@@ -118,13 +118,14 @@ export class WheatonTrafficEngine {
       for (const dir of [1, -1] as const) {
         for (let k = 0; k < countPerDir; k++) {
           const phase = ((k + rand() * 0.72) / countPerDir) % 1;
-          const speedMps = isMajor ? 210 + rand() * 130 : 130 + rand() * 85;
+          // Calm, neighborhood-safe speeds (~25–35 mph feel on major corridors, ~15–25 mph on arterials)
+          const speedMps = isMajor ? 16 + rand() * 10 : 10 + rand() * 7;
           this.cars.push({
             roadIdx: rIdx,
             dir,
             phase,
             speedMps,
-            tailM: isMajor ? 95 + rand() * 65 : 58 + rand() * 40,
+            tailM: isMajor ? 32 + rand() * 20 : 20 + rand() * 14,
             radiusPx: isMajor ? 9 + rand() * 4 : 6.5 + rand() * 3,
             brightness: isMajor ? 0.75 + rand() * 0.25 : 0.52 + rand() * 0.25,
             isHeadlight: dir === 1,
