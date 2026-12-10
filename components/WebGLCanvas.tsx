@@ -1140,7 +1140,7 @@ export default function WebGLCanvas({
     targetX: 0,
     targetY: 0.03,
     targetZ: 0,
-    dragMode: "none" as "none" | "pan" | "orbit",
+    dragMode: "none" as "none" | "pan" | "orbit" | "pinch",
     lastX: 0,
     lastY: 0,
     dragMoved: false,
@@ -1151,6 +1151,15 @@ export default function WebGLCanvas({
     focusStartSec: 0,
     focusUntilSec: 0,
   });
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(
+    new Map()
+  );
+  const pinchRef = useRef<{
+    dist: number;
+    angle: number;
+    midX: number;
+    midY: number;
+  } | null>(null);
   const cityHitsRef = useRef<
     { doodle: Doodle; sx: number; sy: number; r: number; depth: number }[]
   >([]);
@@ -3493,24 +3502,72 @@ export default function WebGLCanvas({
   }, []);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (propsRef.current.layoutMode === "city") {
-      const cam = cityCameraRef.current;
-      // Right-click or Shift/Ctrl/Meta + drag = Orbit & Tilt; Left-click drag = Pan map
-      cam.dragMode =
-        e.button === 2 || e.shiftKey || e.ctrlKey || e.metaKey
-          ? "orbit"
-          : "pan";
-      cam.lastX = e.clientX;
-      cam.lastY = e.clientY;
-      cam.dragMoved = false;
-      cam.lastUserInteractSec = performance.now() / 1000;
-      cam.focusDoodleId = null;
-      cam.focusUntilSec = 0;
+    if (propsRef.current.layoutMode !== "city") return;
+    const cam = cityCameraRef.current;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture is unsupported
     }
+    activePointersRef.current.set(e.pointerId, { x: px, y: py });
+
+    cam.lastUserInteractSec = performance.now() / 1000;
+    cam.focusDoodleId = null;
+    cam.focusUntilSec = 0;
+
+    if (activePointersRef.current.size >= 2) {
+      // Two-finger pinch-to-zoom + twist-to-rotate + pan
+      const pts = Array.from(activePointersRef.current.values());
+      const p0 = pts[0];
+      const p1 = pts[1];
+      pinchRef.current = {
+        dist: Math.max(1, Math.hypot(p1.x - p0.x, p1.y - p0.y)),
+        angle: Math.atan2(p1.y - p0.y, p1.x - p0.x),
+        midX: (p0.x + p1.x) * 0.5,
+        midY: (p0.y + p1.y) * 0.5,
+      };
+      cam.dragMode = "pinch";
+      cam.dragMoved = true;
+      cam.userMovedCamera = true;
+      return;
+    }
+
+    // Single pointer: Right-click or Shift/Ctrl/Meta + drag = Orbit & Tilt; Left-click/touch = Pan
+    cam.dragMode =
+      e.button === 2 || e.shiftKey || e.ctrlKey || e.metaKey ? "orbit" : "pan";
+    cam.lastX = e.clientX;
+    cam.lastY = e.clientY;
+    cam.dragMoved = false;
   };
 
-  const handlePointerUp = () => {
-    cityCameraRef.current.dragMode = "none";
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+
+    const cam = cityCameraRef.current;
+    if (activePointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
+    if (activePointersRef.current.size === 1) {
+      // Seamlessly continue panning with the remaining finger without jumping
+      const remaining = Array.from(activePointersRef.current.values())[0];
+      const rect = e.currentTarget.getBoundingClientRect();
+      cam.dragMode = "pan";
+      cam.lastX = rect.left + remaining.x;
+      cam.lastY = rect.top + remaining.y;
+    } else if (activePointersRef.current.size === 0) {
+      cam.dragMode = "none";
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -3522,10 +3579,83 @@ export default function WebGLCanvas({
       y: my,
       active: true,
     };
+
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: mx, y: my });
+    }
+
     if (propsRef.current.layoutMode === "city") {
       const cam = cityCameraRef.current;
       cam.lastUserInteractSec = performance.now() / 1000;
-      if (cam.dragMode !== "none") {
+
+      // Two-finger pinch zoom + twist rotate + midpoint pan
+      if (activePointersRef.current.size >= 2 && pinchRef.current) {
+        const pts = Array.from(activePointersRef.current.values());
+        const p0 = pts[0];
+        const p1 = pts[1];
+        const newPinchDist = Math.max(1, Math.hypot(p1.x - p0.x, p1.y - p0.y));
+        const newAngle = Math.atan2(p1.y - p0.y, p1.x - p0.x);
+        const newMidX = (p0.x + p1.x) * 0.5;
+        const newMidY = (p0.y + p1.y) * 0.5;
+
+        const prev = pinchRef.current;
+        const { width, height } = sizeRef.current;
+
+        // 1) Pinch zoom toward midpoint between fingers
+        const oldCamDist = cam.dist;
+        const zoomRatio = prev.dist / newPinchDist;
+        const newCamDist = Math.min(5.6, Math.max(0.16, oldCamDist * zoomRatio));
+
+        const ray = getCityCameraRay(newMidX, newMidY, width, height, cam);
+        if (ray.dir[1] < -0.02) {
+          const t = -ray.origin[1] / ray.dir[1];
+          if (t > 0 && t < 16) {
+            const gx = ray.origin[0] + t * ray.dir[0];
+            const gz = ray.origin[2] + t * ray.dir[2];
+            const factor = 1 - newCamDist / oldCamDist;
+            cam.targetX = Math.max(
+              -2.2,
+              Math.min(2.2, cam.targetX + (gx - cam.targetX) * factor)
+            );
+            cam.targetZ = Math.max(
+              -2.2,
+              Math.min(2.2, cam.targetZ + (gz - cam.targetZ) * factor)
+            );
+          }
+        }
+        cam.dist = newCamDist;
+
+        // 2) Two-finger midpoint pan
+        const mdx = newMidX - prev.midX;
+        const mdy = newMidY - prev.midY;
+        const panScale = cam.dist * 0.00145;
+        const cosY = Math.cos(cam.yaw);
+        const sinY = Math.sin(cam.yaw);
+        cam.targetX = Math.max(
+          -2.2,
+          Math.min(2.2, cam.targetX + (-mdx * cosY - mdy * sinY) * panScale)
+        );
+        cam.targetZ = Math.max(
+          -2.2,
+          Math.min(2.2, cam.targetZ + (mdx * sinY - mdy * cosY) * panScale)
+        );
+
+        // 3) Two-finger twist to rotate camera yaw
+        const dAngle = shortestAngleDelta(prev.angle, newAngle);
+        cam.yaw -= dAngle;
+
+        pinchRef.current = {
+          dist: newPinchDist,
+          angle: newAngle,
+          midX: newMidX,
+          midY: newMidY,
+        };
+        cam.dragMoved = true;
+        cam.userMovedCamera = true;
+        return;
+      }
+
+      if (cam.dragMode !== "none" && cam.dragMode !== "pinch") {
         const dx = e.clientX - cam.lastX;
         const dy = e.clientY - cam.lastY;
         if (Math.hypot(dx, dy) > 2) {
@@ -3580,6 +3710,8 @@ export default function WebGLCanvas({
 
   const handlePointerLeave = () => {
     mouseRef.current.active = false;
+    activePointersRef.current.clear();
+    pinchRef.current = null;
     cityCameraRef.current.dragMode = "none";
     hoveredSurfaceRef.current = null;
   };
@@ -3736,6 +3868,7 @@ export default function WebGLCanvas({
         ref={canvasRef}
         onPointerDown={handlePointerDown}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
         onPointerMove={handlePointerMove}
         onPointerLeave={handlePointerLeave}
         onWheel={handleWheel}
