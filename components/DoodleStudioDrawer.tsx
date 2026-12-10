@@ -692,7 +692,26 @@ export default function DoodleStudioDrawer({
       return;
     }
 
-    const imageDataUrl = canvas.toDataURL("image/png");
+    // Export downscaled to max 768px longest side so uploads & CloudFront loads stay fast
+    const maxExportDim = 768;
+    let imageDataUrl: string;
+    if (canvas.width > maxExportDim || canvas.height > maxExportDim) {
+      const exportScale = maxExportDim / Math.max(canvas.width, canvas.height);
+      const exportCanvas = document.createElement("canvas");
+      exportCanvas.width = Math.max(1, Math.round(canvas.width * exportScale));
+      exportCanvas.height = Math.max(1, Math.round(canvas.height * exportScale));
+      const ectx = exportCanvas.getContext("2d");
+      if (ectx) {
+        ectx.imageSmoothingEnabled = true;
+        ectx.imageSmoothingQuality = "high";
+        ectx.drawImage(canvas, 0, 0, exportCanvas.width, exportCanvas.height);
+        imageDataUrl = exportCanvas.toDataURL("image/png");
+      } else {
+        imageDataUrl = canvas.toDataURL("image/png");
+      }
+    } else {
+      imageDataUrl = canvas.toDataURL("image/png");
+    }
     setModerationError(null);
     try {
       await onSubmit({

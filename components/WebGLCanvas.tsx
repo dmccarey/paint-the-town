@@ -24,6 +24,10 @@ import {
   WheatonMetroEngine,
   type WheatonMetroDataset,
 } from "@/lib/wheatonMetroEngine";
+import {
+  WheatonTrafficEngine,
+  type WheatonRoadsDataset,
+} from "@/lib/wheatonTrafficEngine";
 
 interface WebGLCanvasProps {
   doodles: Doodle[];
@@ -60,6 +64,8 @@ interface SpriteEntity {
   doodle: Doodle;
   texture: WebGLTexture | null;
   ready: boolean;
+  loading: boolean;
+  lastUsedFrame: number;
   // Physics state in CSS pixels
   x: number;
   y: number;
@@ -641,6 +647,27 @@ const CITY_LINE_FRAGMENT_SHADER = `
   }
 `;
 
+const CITY_COLOR_LINE_VERTEX_SHADER = `
+  attribute vec3 a_pos;
+  attribute vec4 a_color;
+  uniform mat4 u_mvp;
+  varying vec4 v_color;
+
+  void main() {
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+    v_color = a_color;
+  }
+`;
+
+const CITY_COLOR_LINE_FRAGMENT_SHADER = `
+  precision mediump float;
+  varying vec4 v_color;
+
+  void main() {
+    gl_FragColor = v_color;
+  }
+`;
+
 const CITY_MURAL_VERTEX_SHADER = `
   attribute vec3 a_pos;
   attribute vec2 a_uv;
@@ -1080,6 +1107,30 @@ function projectWorldPoint(
   };
 }
 
+const MAX_TEX_DIM = 512;
+const MAX_RESIDENT_TEXTURES = 72;
+const MAX_CONCURRENT_TEX_LOADS = 6;
+
+function downsampleImageForWebGL(img: HTMLImageElement): TexImageSource {
+  const nw = img.naturalWidth || img.width;
+  const nh = img.naturalHeight || img.height;
+  if (nw <= MAX_TEX_DIM && nh <= MAX_TEX_DIM) {
+    return img;
+  }
+  const scale = MAX_TEX_DIM / Math.max(nw, nh);
+  const w = Math.max(1, Math.round(nw * scale));
+  const h = Math.max(1, Math.round(nh * scale));
+  const off = document.createElement("canvas");
+  off.width = w;
+  off.height = h;
+  const ctx = off.getContext("2d");
+  if (!ctx) return img;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(img, 0, 0, w, h);
+  return off;
+}
+
 function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace("#", "");
   if (clean.length === 3) {
@@ -1174,6 +1225,9 @@ export default function WebGLCanvas({
   const entitiesRef = useRef<Map<string, SpriteEntity>>(new Map());
   const particlesRef = useRef<Particle[]>([]);
   const glRef = useRef<WebGLRenderingContext | null>(null);
+  const inFlightTexLoadsRef = useRef<number>(0);
+  const residentTexCountRef = useRef<number>(0);
+  const frameCounterRef = useRef<number>(0);
   const sizeRef = useRef({ width: 1200, height: 800, dpr: 1 });
   const mouseRef = useRef({ x: -9999, y: -9999, active: false });
   const hoveredIdRef = useRef<string | null>(null);
@@ -1188,14 +1242,15 @@ export default function WebGLCanvas({
     trackCount: number;
     stations: { name: string; x: number; z: number }[];
   } | null>(null);
+  const trafficRef = useRef<WheatonTrafficEngine | null>(null);
   const cityLoadingRef = useRef(false);
   const cityCameraRef = useRef({
-    yaw: 0.45,
-    elevRad: (32 * Math.PI) / 180,
-    dist: 2.05,
-    targetX: 0,
+    yaw: 0.55,
+    elevRad: (24 * Math.PI) / 180,
+    dist: 0.82,
+    targetX: 0.56,
     targetY: 0.03,
-    targetZ: 0,
+    targetZ: 0.485,
     dragMode: "none" as "none" | "pan" | "orbit" | "pinch",
     lastX: 0,
     lastY: 0,
@@ -1369,11 +1424,23 @@ export default function WebGLCanvas({
             : null
         )
         .catch(() => null),
+      fetch("/data/wheaton-roads.json")
+        .then((res) =>
+          res.ok ? (res.json() as Promise<WheatonRoadsDataset>) : null
+        )
+        .catch(() => null),
     ])
-      .then(([raw, metroData, bizData]) => {
+      .then(([raw, metroData, bizData, roadsData]) => {
         cityCenterRef.current = raw.center;
         const mesh = buildWheatonCityMesh(raw);
         cityMeshRef.current = mesh;
+
+        if (roadsData && Array.isArray(roadsData.roads) && roadsData.roads.length > 0) {
+          trafficRef.current = new WheatonTrafficEngine(
+            roadsData.roads,
+            raw.center
+          );
+        }
 
         if (metroData && Array.isArray(metroData.track) && metroData.track.length >= 2) {
           const trackPts: number[] = [];
@@ -1547,11 +1614,11 @@ export default function WebGLCanvas({
       cam.dist = Math.min(5.6, cam.dist * 1.38);
       cam.userMovedCamera = true;
     } else if (cityNavSignal.action === "reset") {
-      cam.targetX = 0;
+      cam.targetX = 0.56;
       cam.targetY = 0.03;
-      cam.targetZ = 0;
-      cam.dist = 2.05;
-      cam.elevRad = (32 * Math.PI) / 180;
+      cam.targetZ = 0.485;
+      cam.dist = 0.82;
+      cam.elevRad = (24 * Math.PI) / 180;
       cam.userMovedCamera = false;
     }
   }, [cityNavSignal]);
@@ -1581,12 +1648,16 @@ export default function WebGLCanvas({
       if (!incomingIds.has(id)) {
         if (gl && entity.texture) {
           gl.deleteTexture(entity.texture);
+          residentTexCountRef.current = Math.max(
+            0,
+            residentTexCountRef.current - 1
+          );
         }
         map.delete(id);
       }
     }
 
-    // Add new doodles
+    // Add new doodles (textures are loaded lazily on demand when visible in frustum)
     const nowSec = performance.now() / 1000;
     for (const doodle of doodles) {
       if (map.has(doodle.id)) {
@@ -1616,6 +1687,8 @@ export default function WebGLCanvas({
         doodle,
         texture: null,
         ready: false,
+        loading: false,
+        lastUsedFrame: 0,
         x: startX,
         y: startY,
         vx:
@@ -1656,50 +1729,6 @@ export default function WebGLCanvas({
 
       map.set(doodle.id, entity);
       spawnBurst(startX, startY, doodle.accentColor, 26);
-
-      // Load image into WebGL texture
-      const img = new Image();
-      img.crossOrigin = "anonymous";
-      img.onload = () => {
-        const currentGl = glRef.current;
-        const currentEntity = entitiesRef.current.get(doodle.id);
-        if (!currentGl || !currentEntity) return;
-
-        const tex = currentGl.createTexture();
-        if (!tex) return;
-        currentGl.bindTexture(currentGl.TEXTURE_2D, tex);
-        currentGl.texParameteri(
-          currentGl.TEXTURE_2D,
-          currentGl.TEXTURE_WRAP_S,
-          currentGl.CLAMP_TO_EDGE
-        );
-        currentGl.texParameteri(
-          currentGl.TEXTURE_2D,
-          currentGl.TEXTURE_WRAP_T,
-          currentGl.CLAMP_TO_EDGE
-        );
-        currentGl.texParameteri(
-          currentGl.TEXTURE_2D,
-          currentGl.TEXTURE_MIN_FILTER,
-          currentGl.LINEAR
-        );
-        currentGl.texParameteri(
-          currentGl.TEXTURE_2D,
-          currentGl.TEXTURE_MAG_FILTER,
-          currentGl.LINEAR
-        );
-        currentGl.texImage2D(
-          currentGl.TEXTURE_2D,
-          0,
-          currentGl.RGBA,
-          currentGl.RGBA,
-          currentGl.UNSIGNED_BYTE,
-          img
-        );
-        currentEntity.texture = tex;
-        currentEntity.ready = true;
-      };
-      img.src = doodle.imageDataUrl;
     }
   }, [doodles]);
 
@@ -1760,6 +1789,11 @@ export default function WebGLCanvas({
       CITY_LINE_VERTEX_SHADER,
       CITY_LINE_FRAGMENT_SHADER
     );
+    const cityColorLineProgram = createProgram(
+      gl,
+      CITY_COLOR_LINE_VERTEX_SHADER,
+      CITY_COLOR_LINE_FRAGMENT_SHADER
+    );
     const cityMuralProgram = createProgram(
       gl,
       CITY_MURAL_VERTEX_SHADER,
@@ -1785,6 +1819,7 @@ export default function WebGLCanvas({
       !citySolidProgram ||
       !cityEdgeProgram ||
       !cityLineProgram ||
+      !cityColorLineProgram ||
       !cityMuralProgram ||
       !cityPointProgram ||
       !cloudProgram
@@ -1837,6 +1872,8 @@ export default function WebGLCanvas({
     const metroPointPosBuffer = gl.createBuffer();
     const metroPointSizeBuffer = gl.createBuffer();
     const metroPointColorBuffer = gl.createBuffer();
+    const trafficStreakPosBuffer = gl.createBuffer();
+    const trafficStreakColBuffer = gl.createBuffer();
     let cityUploaded = false;
     let metroUploaded = false;
     let bizUploaded = false;
@@ -1944,6 +1981,12 @@ export default function WebGLCanvas({
       pos: gl.getAttribLocation(cityLineProgram, "a_pos"),
       mvp: gl.getUniformLocation(cityLineProgram, "u_mvp"),
       color: gl.getUniformLocation(cityLineProgram, "u_color"),
+    };
+
+    const cityColorLineLoc = {
+      pos: gl.getAttribLocation(cityColorLineProgram, "a_pos"),
+      color: gl.getAttribLocation(cityColorLineProgram, "a_color"),
+      mvp: gl.getUniformLocation(cityColorLineProgram, "u_mvp"),
     };
 
     const cityMuralLoc = {
@@ -2058,34 +2101,100 @@ export default function WebGLCanvas({
       }
     }
 
-    // Reload textures for any entities that were queued before GL context initialized
-    for (const entity of entitiesRef.current.values()) {
-      if (!entity.ready && !entity.texture) {
-        const img = new Image();
-        img.crossOrigin = "anonymous";
-        img.onload = () => {
-          if (!glRef.current) return;
-          const tex = gl.createTexture();
-          if (!tex) return;
-          gl.bindTexture(gl.TEXTURE_2D, tex);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-          gl.texImage2D(
-            gl.TEXTURE_2D,
-            0,
-            gl.RGBA,
-            gl.RGBA,
-            gl.UNSIGNED_BYTE,
-            img
-          );
-          entity.texture = tex;
-          entity.ready = true;
-        };
-        img.src = entity.doodle.imageDataUrl;
+    // Lazy on-demand texture loader with 512px downscaling & LRU VRAM budgeting
+    const evictLruTexturesIfNeeded = () => {
+      if (residentTexCountRef.current <= MAX_RESIDENT_TEXTURES) return;
+      const loaded: SpriteEntity[] = [];
+      for (const ent of entitiesRef.current.values()) {
+        if (ent.ready && ent.texture) loaded.push(ent);
       }
-    }
+      if (loaded.length <= MAX_RESIDENT_TEXTURES) {
+        residentTexCountRef.current = loaded.length;
+        return;
+      }
+      loaded.sort((a, b) => a.lastUsedFrame - b.lastUsedFrame);
+      const toEvict = loaded.length - MAX_RESIDENT_TEXTURES;
+      for (let i = 0; i < toEvict; i++) {
+        const victim = loaded[i];
+        if (victim.texture) {
+          gl.deleteTexture(victim.texture);
+          victim.texture = null;
+          victim.ready = false;
+        }
+      }
+      residentTexCountRef.current = MAX_RESIDENT_TEXTURES;
+    };
+
+    const ensureEntityTexture = (entity: SpriteEntity) => {
+      entity.lastUsedFrame = frameCounterRef.current;
+      if (entity.ready && entity.texture) return;
+      if (entity.loading) return;
+      if (inFlightTexLoadsRef.current >= MAX_CONCURRENT_TEX_LOADS) return;
+
+      entity.loading = true;
+      inFlightTexLoadsRef.current += 1;
+      const targetId = entity.doodle.id;
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => {
+        inFlightTexLoadsRef.current = Math.max(
+          0,
+          inFlightTexLoadsRef.current - 1
+        );
+        const currentGl = glRef.current;
+        const currentEntity = entitiesRef.current.get(targetId);
+        if (!currentEntity) return;
+        currentEntity.loading = false;
+        if (!currentGl || currentEntity.texture) return;
+
+        const source = downsampleImageForWebGL(img);
+        const tex = currentGl.createTexture();
+        if (!tex) return;
+        currentGl.bindTexture(currentGl.TEXTURE_2D, tex);
+        currentGl.texParameteri(
+          currentGl.TEXTURE_2D,
+          currentGl.TEXTURE_WRAP_S,
+          currentGl.CLAMP_TO_EDGE
+        );
+        currentGl.texParameteri(
+          currentGl.TEXTURE_2D,
+          currentGl.TEXTURE_WRAP_T,
+          currentGl.CLAMP_TO_EDGE
+        );
+        currentGl.texParameteri(
+          currentGl.TEXTURE_2D,
+          currentGl.TEXTURE_MIN_FILTER,
+          currentGl.LINEAR
+        );
+        currentGl.texParameteri(
+          currentGl.TEXTURE_2D,
+          currentGl.TEXTURE_MAG_FILTER,
+          currentGl.LINEAR
+        );
+        currentGl.texImage2D(
+          currentGl.TEXTURE_2D,
+          0,
+          currentGl.RGBA,
+          currentGl.RGBA,
+          currentGl.UNSIGNED_BYTE,
+          source
+        );
+        currentEntity.texture = tex;
+        currentEntity.ready = true;
+        currentEntity.lastUsedFrame = frameCounterRef.current;
+        residentTexCountRef.current += 1;
+        evictLruTexturesIfNeeded();
+      };
+      img.onerror = () => {
+        inFlightTexLoadsRef.current = Math.max(
+          0,
+          inFlightTexLoadsRef.current - 1
+        );
+        const currentEntity = entitiesRef.current.get(targetId);
+        if (currentEntity) currentEntity.loading = false;
+      };
+      img.src = entity.doodle.imageDataUrl;
+    };
 
     let rafId = 0;
     let lastTs = performance.now();
@@ -2099,6 +2208,7 @@ export default function WebGLCanvas({
 
     const frame = (ts: number) => {
       rafId = requestAnimationFrame(frame);
+      frameCounterRef.current += 1;
       const rawDt = Math.min(0.05, (ts - lastTs) / 1000);
       lastTs = ts;
 
@@ -2500,11 +2610,11 @@ export default function WebGLCanvas({
               ? doodlePrimarySlot.get(cam.focusDoodleId) ?? null
               : null;
 
-          // Default overview camera targets
-          const overviewElevRad = ((26 + (targetPitchDeg / 55) * 42) * Math.PI) / 180;
-          let desiredTargetX = 0;
-          let desiredTargetY = 0.06;
-          let desiredTargetZ = 0;
+          // Default overview camera targets (centered on Downtown Wheaton)
+          const overviewElevRad = ((24 + (targetPitchDeg / 55) * 42) * Math.PI) / 180;
+          let desiredTargetX = 0.56;
+          let desiredTargetY = 0.04;
+          let desiredTargetZ = 0.485;
           let desiredElevRad = overviewElevRad;
 
           // Resolve the exact building surface for the focused doodle
@@ -2662,11 +2772,11 @@ export default function WebGLCanvas({
               cam.targetY += (desiredTargetY - cam.targetY) * returnLerp;
               cam.targetZ += (desiredTargetZ - cam.targetZ) * returnLerp;
               if (
-                cam.dist < 1.85 &&
+                cam.dist < 0.72 &&
                 cam.focusUntilSec > 0 &&
                 nowSec - cam.focusUntilSec < 3.5
               ) {
-                cam.dist += (2.05 - cam.dist) * returnLerp;
+                cam.dist += (0.82 - cam.dist) * returnLerp;
               }
             }
           }
@@ -2858,6 +2968,98 @@ export default function WebGLCanvas({
             }
           }
 
+          // 3A-3. Animated Wheaton Road Traffic (ivory-gold headlights & coral-amber taillights)
+          const traffic = trafficRef.current;
+          if (traffic) {
+            const tf = traffic.step(rawDt * gSpeed, !isPaused);
+            gl.depthMask(false);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+
+            if (tf.streakVertCount > 0) {
+              gl.useProgram(cityColorLineProgram);
+              gl.uniformMatrix4fv(cityColorLineLoc.mvp, false, mvp);
+
+              gl.bindBuffer(gl.ARRAY_BUFFER, trafficStreakPosBuffer);
+              gl.bufferData(
+                gl.ARRAY_BUFFER,
+                tf.streakPos.subarray(0, tf.streakVertCount * 3),
+                gl.DYNAMIC_DRAW
+              );
+              gl.enableVertexAttribArray(cityColorLineLoc.pos);
+              gl.vertexAttribPointer(
+                cityColorLineLoc.pos,
+                3,
+                gl.FLOAT,
+                false,
+                0,
+                0
+              );
+
+              gl.bindBuffer(gl.ARRAY_BUFFER, trafficStreakColBuffer);
+              gl.bufferData(
+                gl.ARRAY_BUFFER,
+                tf.streakCol.subarray(0, tf.streakVertCount * 4),
+                gl.DYNAMIC_DRAW
+              );
+              gl.enableVertexAttribArray(cityColorLineLoc.color);
+              gl.vertexAttribPointer(
+                cityColorLineLoc.color,
+                4,
+                gl.FLOAT,
+                false,
+                0,
+                0
+              );
+
+              gl.drawArrays(gl.LINES, 0, tf.streakVertCount);
+            }
+
+            if (tf.ptCount > 0) {
+              gl.useProgram(cityPointProgram);
+              gl.uniformMatrix4fv(cityPointLoc.mvp, false, mvp);
+              gl.uniform1f(cityPointLoc.dpr, dpr);
+
+              gl.bindBuffer(gl.ARRAY_BUFFER, metroPointPosBuffer);
+              gl.bufferData(
+                gl.ARRAY_BUFFER,
+                tf.ptPos.subarray(0, tf.ptCount * 3),
+                gl.DYNAMIC_DRAW
+              );
+              gl.enableVertexAttribArray(cityPointLoc.pos);
+              gl.vertexAttribPointer(cityPointLoc.pos, 3, gl.FLOAT, false, 0, 0);
+
+              gl.bindBuffer(gl.ARRAY_BUFFER, metroPointSizeBuffer);
+              gl.bufferData(
+                gl.ARRAY_BUFFER,
+                tf.ptSize.subarray(0, tf.ptCount),
+                gl.DYNAMIC_DRAW
+              );
+              gl.enableVertexAttribArray(cityPointLoc.size);
+              gl.vertexAttribPointer(cityPointLoc.size, 1, gl.FLOAT, false, 0, 0);
+
+              gl.bindBuffer(gl.ARRAY_BUFFER, metroPointColorBuffer);
+              gl.bufferData(
+                gl.ARRAY_BUFFER,
+                tf.ptCol.subarray(0, tf.ptCount * 4),
+                gl.DYNAMIC_DRAW
+              );
+              gl.enableVertexAttribArray(cityPointLoc.color);
+              gl.vertexAttribPointer(
+                cityPointLoc.color,
+                4,
+                gl.FLOAT,
+                false,
+                0,
+                0
+              );
+
+              gl.drawArrays(gl.POINTS, 0, tf.ptCount);
+            }
+
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+            gl.depthMask(true);
+          }
+
           // Solo-extrusion state during idle tour: flatten all other buildings smoothly to ground footprints
           const isSoloTour = Boolean(propsRef.current.tourActive && focusedSlot);
           const soloBuildingIdx =
@@ -3006,6 +3208,62 @@ export default function WebGLCanvas({
           const isPicking = propsRef.current.pickingBuilding;
 
           if (muralJobs.length > 0) {
+            // Camera eye for backface & distance culling so off-screen/far murals don't burn VRAM or draw calls
+            const camEyeX =
+              cam.targetX + Math.sin(cam.yaw) * Math.cos(cam.elevRad) * cam.dist;
+            const camEyeY = cam.targetY + Math.sin(cam.elevRad) * cam.dist;
+            const camEyeZ =
+              cam.targetZ + Math.cos(cam.yaw) * Math.cos(cam.elevRad) * cam.dist;
+
+            // Filter to visible, front-facing murals and sort nearest-first so closest murals get texture priority
+            const visibleJobs: {
+              job: (typeof muralJobs)[number];
+              proj: { sx: number; sy: number; depth: number; visible: boolean };
+              dist3d: number;
+              jIdx: number;
+            }[] = [];
+
+            for (let jIdx = 0; jIdx < muralJobs.length; jIdx++) {
+              const job = muralJobs[jIdx];
+              const { slot } = job;
+              if (
+                soloBuildingIdx >= 0 &&
+                focusedSlot &&
+                slot.buildingId !== focusedSlot.buildingId
+              ) {
+                continue;
+              }
+              const toEyeX = camEyeX - slot.center[0];
+              const toEyeY = camEyeY - slot.center[1];
+              const toEyeZ = camEyeZ - slot.center[2];
+              const dist3d = Math.hypot(toEyeX, toEyeY, toEyeZ);
+
+              // Backface cull: skip walls facing completely away from the camera
+              const dotN =
+                (toEyeX * slot.normal[0] +
+                  toEyeY * slot.normal[1] +
+                  toEyeZ * slot.normal[2]) /
+                Math.max(1e-4, dist3d);
+              if (dotN < -0.15) continue;
+
+              const proj = projectWorldPoint(
+                mvp,
+                slot.center[0],
+                slot.center[1],
+                slot.center[2],
+                width,
+                height
+              );
+              // Frustum cull (always keep focused spotlight slot)
+              if (!proj.visible && slot !== focusedSlot) continue;
+
+              visibleJobs.push({ job, proj, dist3d, jIdx });
+            }
+
+            // Nearest murals get priority for texture loading & stay within the LRU budget
+            visibleJobs.sort((a, b) => a.dist3d - b.dist3d);
+            const drawLimit = Math.min(visibleJobs.length, MAX_RESIDENT_TEXTURES);
+
             gl.depthMask(false); // keep depth test ON so buildings occlude murals, don't write transparent depth
             gl.useProgram(cityMuralProgram);
             gl.bindBuffer(gl.ARRAY_BUFFER, cityMuralBuffer);
@@ -3016,31 +3274,17 @@ export default function WebGLCanvas({
             const rawMx = mouseRef.current.x;
             const rawMy = mouseRef.current.y;
 
-            for (let jIdx = 0; jIdx < muralJobs.length; jIdx++) {
-              const { slot, entity, cycleAlpha } = muralJobs[jIdx];
+            for (let vIdx = 0; vIdx < drawLimit; vIdx++) {
+              const { job, proj, jIdx } = visibleJobs[vIdx];
+              const { slot, entity, cycleAlpha } = job;
+              ensureEntityTexture(entity);
               if (!entity.ready || !entity.texture) continue;
-              // During solo-building tour, only display murals on the extruded spotlight building
-              if (
-                soloBuildingIdx >= 0 &&
-                focusedSlot &&
-                slot.buildingId !== focusedSlot.buildingId
-              ) {
-                continue;
-              }
 
               const d = entity.doodle;
               const t = simTime * d.speed;
               const age = Math.max(0, nowSec - entity.spawnTime);
               const spawnGlow = age < 1.2 ? 1.0 - age / 1.2 : 0.0;
 
-              const proj = projectWorldPoint(
-                mvp,
-                slot.center[0],
-                slot.center[1],
-                slot.center[2],
-                width,
-                height
-              );
               const hitR = Math.max(
                 18,
                 Math.min(64, Math.sqrt(slot.wallArea) * height * 0.55)
@@ -3504,6 +3748,7 @@ export default function WebGLCanvas({
           const targetHover = isHovered || isSelected ? 1 : 0;
           entity.hoverAmount += (targetHover - entity.hoverAmount) * 0.16;
 
+          ensureEntityTexture(entity);
           if (!entity.ready || !entity.texture) continue;
 
           const age = Math.max(0, nowSec - entity.spawnTime);
@@ -3825,6 +4070,7 @@ export default function WebGLCanvas({
         const targetHover = isHovered || isSelected ? 1 : 0;
         entity.hoverAmount += (targetHover - entity.hoverAmount) * 0.16;
 
+        ensureEntityTexture(entity);
         if (!entity.ready || !entity.texture) continue;
 
         // Entrance pop-in
@@ -3905,7 +4151,10 @@ export default function WebGLCanvas({
         if (entity.texture) gl.deleteTexture(entity.texture);
         entity.texture = null;
         entity.ready = false;
+        entity.loading = false;
       }
+      residentTexCountRef.current = 0;
+      inFlightTexLoadsRef.current = 0;
       gl.deleteBuffer(bgBuffer);
       gl.deleteBuffer(spriteBuffer);
       gl.deleteBuffer(cylMeshBuffer);
@@ -3922,6 +4171,8 @@ export default function WebGLCanvas({
       gl.deleteBuffer(metroPointPosBuffer);
       gl.deleteBuffer(metroPointSizeBuffer);
       gl.deleteBuffer(metroPointColorBuffer);
+      gl.deleteBuffer(trafficStreakPosBuffer);
+      gl.deleteBuffer(trafficStreakColBuffer);
       gl.deleteBuffer(particlePosBuffer);
       gl.deleteBuffer(particleSizeBuffer);
       gl.deleteBuffer(particleColorBuffer);
@@ -3933,6 +4184,7 @@ export default function WebGLCanvas({
       gl.deleteProgram(citySolidProgram);
       gl.deleteProgram(cityEdgeProgram);
       gl.deleteProgram(cityLineProgram);
+      gl.deleteProgram(cityColorLineProgram);
       gl.deleteProgram(cityMuralProgram);
       gl.deleteProgram(cityPointProgram);
       gl.deleteProgram(cloudProgram);
