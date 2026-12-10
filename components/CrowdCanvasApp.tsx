@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   App as AntdApp,
   Button,
@@ -28,12 +28,51 @@ function CrowdCanvasContent() {
     id: string;
     seq: number;
   } | null>(null);
+  const [fireworksSignal, setFireworksSignal] = useState<{
+    id: string;
+    color: string;
+    seq: number;
+  } | null>(null);
   const [selectedSurface, setSelectedSurface] = useState<MuralSurface | null>(
     null
   );
   const [pickingBuilding, setPickingBuilding] = useState(false);
 
-  // Initial load + live crowd-sync polling every 5s
+  const seenIdsRef = useRef<Set<string> | null>(null);
+  const studioOpenRef = useRef(false);
+
+  useEffect(() => {
+    studioOpenRef.current = studioOpen || pickingBuilding;
+  }, [studioOpen, pickingBuilding]);
+
+  const celebrateDoodle = useCallback(
+    (doodle: Doodle, isRemote: boolean) => {
+      setSelectedDoodleId(doodle.id);
+      setFireworksSignal((prev) => ({
+        id: doodle.id,
+        color: doodle.accentColor || "#38bdf8",
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      // Don't hijack camera while the local user is actively drawing or picking a wall
+      if (!isRemote || !studioOpenRef.current) {
+        setFocusDoodleSignal((prev) => ({
+          id: doodle.id,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      }
+      notification.success({
+        title: doodle.buildingName
+          ? `New mural on ${doodle.buildingName}!`
+          : "New mural painted on Wheaton!",
+        description: `"${doodle.title}" by ${doodle.artist} just landed on the map.`,
+        placement: "bottomLeft",
+        duration: 4.5,
+      });
+    },
+    [notification]
+  );
+
+  // Initial load + fast 2.5s crowd-sync polling so any device's submission triggers fireworks & spotlight
   useEffect(() => {
     let active = true;
     const load = async () => {
@@ -41,20 +80,36 @@ function CrowdCanvasContent() {
         const res = await fetch("/api/doodles", { cache: "no-store" });
         if (!res.ok || !active) return;
         const data = (await res.json()) as { doodles?: Doodle[] };
-        if (active && Array.isArray(data.doodles)) {
-          setDoodles(data.doodles);
+        if (!active || !Array.isArray(data.doodles)) return;
+
+        const incoming = data.doodles;
+        if (seenIdsRef.current === null) {
+          seenIdsRef.current = new Set(incoming.map((d) => d.id));
+        } else {
+          const newlyArrived: Doodle[] = [];
+          for (const d of incoming) {
+            if (!seenIdsRef.current.has(d.id)) {
+              seenIdsRef.current.add(d.id);
+              newlyArrived.push(d);
+            }
+          }
+          if (newlyArrived.length > 0) {
+            const latest = newlyArrived[newlyArrived.length - 1];
+            celebrateDoodle(latest, true);
+          }
         }
+        setDoodles(incoming);
       } catch {
         // ignore transient polling errors
       }
     };
     void load();
-    const interval = setInterval(load, 5000);
+    const interval = setInterval(load, 2500);
     return () => {
       active = false;
       clearInterval(interval);
     };
-  }, []);
+  }, [celebrateDoodle]);
 
   const handleSubmitDoodle = async (payload: CreateDoodlePayload) => {
     setSubmitting(true);
@@ -86,21 +141,12 @@ function CrowdCanvasContent() {
         throw new Error(err.error || "Could not submit doodle");
       }
       const data = (await res.json()) as { doodle: Doodle };
+      if (seenIdsRef.current) {
+        seenIdsRef.current.add(data.doodle.id);
+      }
       setDoodles((prev) => [...prev, data.doodle]);
-      setSelectedDoodleId(data.doodle.id);
       setSelectedSurface(null);
-      setFocusDoodleSignal((prev) => ({
-        id: data.doodle.id,
-        seq: (prev?.seq ?? 0) + 1,
-      }));
-      notification.success({
-        title: data.doodle.buildingName
-          ? `Mural painted on ${data.doodle.buildingName}!`
-          : "Mural painted on Wheaton!",
-        description: `"${data.doodle.title}" by ${data.doodle.artist} is now live.`,
-        placement: "bottomLeft",
-        duration: 4,
-      });
+      celebrateDoodle(data.doodle, false);
     } catch (err) {
       message.error(
         err instanceof Error ? err.message : "Failed to submit doodle"
@@ -129,6 +175,7 @@ function CrowdCanvasContent() {
         selectedDoodleId={selectedDoodleId}
         nudgeSignal={null}
         focusDoodleSignal={focusDoodleSignal}
+        fireworksSignal={fireworksSignal}
         cityNavSignal={null}
         pickingBuilding={pickingBuilding}
         suppressAutoRotate={studioOpen || submitting}

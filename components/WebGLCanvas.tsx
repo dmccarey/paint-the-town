@@ -39,6 +39,7 @@ interface WebGLCanvasProps {
   selectedDoodleId: string | null;
   nudgeSignal: { id: string; seq: number } | null;
   focusDoodleSignal: { id: string; seq: number } | null;
+  fireworksSignal: { id: string; color: string; seq: number } | null;
   cityNavSignal: {
     action: "zoomIn" | "zoomOut" | "reset";
     seq: number;
@@ -101,6 +102,31 @@ interface Particle {
   r: number;
   g: number;
   b: number;
+}
+
+interface FireworkSpark {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  life: number;
+  maxLife: number;
+  size: number;
+  r: number;
+  g: number;
+  b: number;
+}
+
+interface PendingFireworkBurst {
+  doodleId: string;
+  accentHex: string;
+  triggerAtSec: number;
+  offsetX: number;
+  offsetY: number;
+  offsetZ: number;
+  paletteIndex: number;
 }
 
 const ANIM_MODE_INDEX: Record<AnimationStyle, number> = {
@@ -1106,6 +1132,7 @@ export default function WebGLCanvas({
   selectedDoodleId,
   nudgeSignal,
   focusDoodleSignal,
+  fireworksSignal,
   cityNavSignal,
   pickingBuilding,
   suppressAutoRotate,
@@ -1164,6 +1191,8 @@ export default function WebGLCanvas({
     { doodle: Doodle; sx: number; sy: number; r: number; depth: number }[]
   >([]);
   const hoveredSurfaceRef = useRef<MuralSurface | null>(null);
+  const fireworksRef = useRef<FireworkSpark[]>([]);
+  const pendingBurstsRef = useRef<PendingFireworkBurst[]>([]);
   const keysRef = useRef<Set<string>>(new Set());
   const shiftKeyRef = useRef(false);
   const [cityPois, setCityPois] = useState<CityPoi[]>([]);
@@ -1412,6 +1441,41 @@ export default function WebGLCanvas({
     cityCameraRef.current.focusUntilSec = nowSec + 6.5;
     cityCameraRef.current.userMovedCamera = false;
   }, [focusDoodleSignal]);
+
+  // Queue 3 staggered celebratory 3D firework bursts above the target building
+  useEffect(() => {
+    if (!fireworksSignal) return;
+    const nowSec = performance.now() / 1000;
+    pendingBurstsRef.current.push(
+      {
+        doodleId: fireworksSignal.id,
+        accentHex: fireworksSignal.color || "#38bdf8",
+        triggerAtSec: nowSec + 0.05,
+        offsetX: 0,
+        offsetY: 0.11,
+        offsetZ: 0,
+        paletteIndex: 0,
+      },
+      {
+        doodleId: fireworksSignal.id,
+        accentHex: fireworksSignal.color || "#facc15",
+        triggerAtSec: nowSec + 0.55,
+        offsetX: 0.055,
+        offsetY: 0.15,
+        offsetZ: -0.04,
+        paletteIndex: 1,
+      },
+      {
+        doodleId: fireworksSignal.id,
+        accentHex: fireworksSignal.color || "#f472b6",
+        triggerAtSec: nowSec + 1.05,
+        offsetX: -0.05,
+        offsetY: 0.13,
+        offsetZ: 0.045,
+        paletteIndex: 2,
+      }
+    );
+  }, [fireworksSignal]);
 
   // Handle floating map navigation buttons (+, -, Reset)
   useEffect(() => {
@@ -2877,6 +2941,142 @@ export default function WebGLCanvas({
             gl.uniform4f(cityLineLoc.color, 0.55, 0.92, 1.0, 0.95);
             gl.drawArrays(gl.LINES, 0, 8);
             gl.depthMask(true);
+          }
+
+          // 3F. 3D Celebratory Fireworks above newly submitted murals (visible across all devices)
+          const pending = pendingBurstsRef.current;
+          const burstColors: [number, number, number][] = [
+            [1.0, 0.84, 0.25], // gold
+            [0.25, 0.82, 1.0], // cyan
+            [1.0, 0.42, 0.72], // pink
+            [0.65, 0.45, 1.0], // violet
+            [0.35, 0.95, 0.65], // mint
+          ];
+          for (let i = pending.length - 1; i >= 0; i--) {
+            const job = pending[i];
+            if (nowSec < job.triggerAtSec) continue;
+            const entIdx = entityList.findIndex(
+              (e) => e.doodle.id === job.doodleId
+            );
+            // If doodle hasn't synced yet, wait briefly (up to 4s) before discarding
+            if (entIdx < 0) {
+              if (nowSec - job.triggerAtSec > 4.0) pending.splice(i, 1);
+              continue;
+            }
+            const targetEnt = entityList[entIdx];
+            const slot = targetEnt.doodle.surface
+              ? targetEnt.doodle.surface
+              : targetEnt.doodle.buildingId
+              ? city.muralSlots.find(
+                  (s) => s.buildingId === targetEnt.doodle.buildingId
+                ) ?? city.muralSlots[entIdx % city.muralSlots.length]
+              : city.muralSlots[entIdx % city.muralSlots.length];
+
+            if (slot) {
+              const bx = slot.center[0] + job.offsetX;
+              const by = slot.center[1] + job.offsetY;
+              const bz = slot.center[2] + job.offsetZ;
+              const [ar, ag, ab] = hexToRgb(job.accentHex);
+              const alt = burstColors[job.paletteIndex % burstColors.length];
+              const sparkCount = 64;
+              for (let s = 0; s < sparkCount; s++) {
+                // Spherical Fibonacci-ish burst distribution
+                const u = Math.random() * 2 - 1;
+                const phi = Math.random() * Math.PI * 2;
+                const sinTheta = Math.sqrt(Math.max(0, 1 - u * u));
+                const speed = 0.09 + Math.random() * 0.18;
+                const useAccent = s % 3 === 0;
+                const useWhite = s % 7 === 0;
+                fireworksRef.current.push({
+                  x: bx,
+                  y: by,
+                  z: bz,
+                  vx: sinTheta * Math.cos(phi) * speed,
+                  vy: u * speed * 0.85 + 0.06,
+                  vz: sinTheta * Math.sin(phi) * speed,
+                  life: 0,
+                  maxLife: 1.15 + Math.random() * 0.85,
+                  size: 14 + Math.random() * 14,
+                  r: useWhite ? 1.0 : useAccent ? ar : alt[0],
+                  g: useWhite ? 0.98 : useAccent ? ag : alt[1],
+                  b: useWhite ? 0.92 : useAccent ? ab : alt[2],
+                });
+              }
+            }
+            pending.splice(i, 1);
+          }
+
+          const sparks = fireworksRef.current;
+          if (sparks.length > 0) {
+            const fwPos: number[] = [];
+            const fwSize: number[] = [];
+            const fwCol: number[] = [];
+
+            for (let i = sparks.length - 1; i >= 0; i--) {
+              const sp = sparks[i];
+              sp.life += rawDt;
+              if (sp.life >= sp.maxLife) {
+                sparks.splice(i, 1);
+                continue;
+              }
+              sp.x += sp.vx * rawDt;
+              sp.y += sp.vy * rawDt;
+              sp.z += sp.vz * rawDt;
+              sp.vy -= 0.22 * rawDt; // gentle gravity arc
+              const drag = Math.pow(0.28, rawDt);
+              sp.vx *= drag;
+              sp.vz *= drag;
+
+              const progress = sp.life / sp.maxLife;
+              const twinkle =
+                progress > 0.55
+                  ? 0.55 + 0.45 * Math.sin(sp.life * 32 + i)
+                  : 1.0;
+              const alpha = Math.pow(1 - progress, 1.35) * twinkle;
+
+              fwPos.push(sp.x, sp.y, sp.z);
+              fwSize.push(sp.size * (1.0 - progress * 0.45));
+              fwCol.push(sp.r, sp.g, sp.b, alpha);
+            }
+
+            if (fwSize.length > 0) {
+              gl.depthMask(false);
+              gl.blendFunc(gl.SRC_ALPHA, gl.ONE); // additive glow for brilliant fireworks
+              gl.useProgram(cityPointProgram);
+              gl.uniformMatrix4fv(cityPointLoc.mvp, false, mvp);
+              gl.uniform1f(cityPointLoc.dpr, dpr);
+
+              gl.bindBuffer(gl.ARRAY_BUFFER, metroPointPosBuffer);
+              gl.bufferData(
+                gl.ARRAY_BUFFER,
+                new Float32Array(fwPos),
+                gl.DYNAMIC_DRAW
+              );
+              gl.enableVertexAttribArray(cityPointLoc.pos);
+              gl.vertexAttribPointer(cityPointLoc.pos, 3, gl.FLOAT, false, 0, 0);
+
+              gl.bindBuffer(gl.ARRAY_BUFFER, metroPointSizeBuffer);
+              gl.bufferData(
+                gl.ARRAY_BUFFER,
+                new Float32Array(fwSize),
+                gl.DYNAMIC_DRAW
+              );
+              gl.enableVertexAttribArray(cityPointLoc.size);
+              gl.vertexAttribPointer(cityPointLoc.size, 1, gl.FLOAT, false, 0, 0);
+
+              gl.bindBuffer(gl.ARRAY_BUFFER, metroPointColorBuffer);
+              gl.bufferData(
+                gl.ARRAY_BUFFER,
+                new Float32Array(fwCol),
+                gl.DYNAMIC_DRAW
+              );
+              gl.enableVertexAttribArray(cityPointLoc.color);
+              gl.vertexAttribPointer(cityPointLoc.color, 4, gl.FLOAT, false, 0, 0);
+
+              gl.drawArrays(gl.POINTS, 0, fwSize.length);
+              gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+              gl.depthMask(true);
+            }
           }
 
           cityHitsRef.current = hits;
