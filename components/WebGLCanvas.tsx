@@ -2282,6 +2282,136 @@ export default function WebGLCanvas({
           const isFocusing =
             cam.focusDoodleId !== null && nowSec < cam.focusUntilSec;
 
+          // Build unified mural assignments FIRST so camera focus, highlight, rendering, and fireworks
+          // all target the exact same building surface 100% of the time!
+          type RenderSlot = {
+            bl: [number, number, number];
+            br: [number, number, number];
+            tl: [number, number, number];
+            tr: [number, number, number];
+            center: [number, number, number];
+            normal: [number, number, number];
+            wallArea: number;
+          };
+
+          const surfaceGroups = new Map<
+            string,
+            { surface: MuralSurface; entities: SpriteEntity[] }
+          >();
+          const pinnedByBuilding = new Map<string, SpriteEntity[]>();
+          const unassignedEntities: SpriteEntity[] = [];
+
+          for (const ent of entityList) {
+            if (ent.doodle.surface) {
+              const wId = ent.doodle.surface.wallId;
+              const existing = surfaceGroups.get(wId);
+              if (existing) {
+                existing.entities.push(ent);
+              } else {
+                surfaceGroups.set(wId, {
+                  surface: ent.doodle.surface,
+                  entities: [ent],
+                });
+              }
+            } else if (ent.doodle.buildingId) {
+              const arr = pinnedByBuilding.get(ent.doodle.buildingId) ?? [];
+              arr.push(ent);
+              pinnedByBuilding.set(ent.doodle.buildingId, arr);
+            } else {
+              unassignedEntities.push(ent);
+            }
+          }
+          const fallbackPool =
+            unassignedEntities.length > 0 ? unassignedEntities : entityList;
+
+          const CYCLE_SECONDS = 4.5;
+          const pickFromGroup = (
+            group: SpriteEntity[]
+          ): { entity: SpriteEntity; cycleAlpha: number } => {
+            const focusedPinned =
+              isFocusing && cam.focusDoodleId
+                ? group.find((p) => p.doodle.id === cam.focusDoodleId)
+                : undefined;
+            if (focusedPinned) {
+              return { entity: focusedPinned, cycleAlpha: 1.0 };
+            }
+            if (group.length === 1) {
+              return { entity: group[0], cycleAlpha: 1.0 };
+            }
+            const cyclePos = simTime / CYCLE_SECONDS;
+            const cycleIdx = Math.floor(cyclePos) % group.length;
+            const frac = cyclePos - Math.floor(cyclePos);
+            const fadeIn = Math.min(1, frac / 0.12);
+            const fadeOut = Math.min(1, (1 - frac) / 0.12);
+            return {
+              entity: group[cycleIdx],
+              cycleAlpha: Math.max(0.15, Math.min(fadeIn, fadeOut)),
+            };
+          };
+
+          const muralJobs: {
+            slot: RenderSlot;
+            entity: SpriteEntity;
+            cycleAlpha: number;
+          }[] = [];
+          const doodlePrimarySlot = new Map<string, RenderSlot>();
+
+          // A) Exact raycast-picked surfaces
+          const pickedWallBuildingIds = new Set<string>();
+          for (const { surface, entities } of surfaceGroups.values()) {
+            pickedWallBuildingIds.add(surface.buildingId);
+            const chosen = pickFromGroup(entities);
+            muralJobs.push({
+              slot: surface,
+              entity: chosen.entity,
+              cycleAlpha: chosen.cycleAlpha,
+            });
+            for (const ent of entities) {
+              if (!doodlePrimarySlot.has(ent.doodle.id)) {
+                doodlePrimarySlot.set(ent.doodle.id, surface);
+              }
+            }
+          }
+
+          // B) Ambient & building-ID pinned facades
+          if (entityList.length > 0 && city.muralSlots.length > 0) {
+            let autoCounter = 0;
+            for (let mIdx = 0; mIdx < city.muralSlots.length; mIdx++) {
+              const slot = city.muralSlots[mIdx];
+              if (pickedWallBuildingIds.has(slot.buildingId)) continue;
+              const pinned = pinnedByBuilding.get(slot.buildingId);
+              if (pinned && pinned.length > 0) {
+                const chosen = pickFromGroup(pinned);
+                muralJobs.push({
+                  slot,
+                  entity: chosen.entity,
+                  cycleAlpha: chosen.cycleAlpha,
+                });
+                for (const ent of pinned) {
+                  if (!doodlePrimarySlot.has(ent.doodle.id)) {
+                    doodlePrimarySlot.set(ent.doodle.id, slot);
+                  }
+                }
+              } else {
+                const ent = fallbackPool[autoCounter % fallbackPool.length];
+                muralJobs.push({
+                  slot,
+                  entity: ent,
+                  cycleAlpha: 1.0,
+                });
+                if (!doodlePrimarySlot.has(ent.doodle.id)) {
+                  doodlePrimarySlot.set(ent.doodle.id, slot);
+                }
+                autoCounter++;
+              }
+            }
+          }
+
+          const focusedSlot =
+            isFocusing && cam.focusDoodleId
+              ? doodlePrimarySlot.get(cam.focusDoodleId) ?? null
+              : null;
+
           // Default overview camera targets
           const overviewElevRad = ((26 + (targetPitchDeg / 55) * 42) * Math.PI) / 180;
           let desiredTargetX = 0;
@@ -2289,49 +2419,33 @@ export default function WebGLCanvas({
           let desiredTargetZ = 0;
           let desiredElevRad = overviewElevRad;
 
-          // Resolve the exact building facade slot for the focused doodle
-          if (isFocusing && entityList.length > 0 && city.muralSlots.length > 0) {
-            const entIdx = entityList.findIndex(
-              (e) => e.doodle.id === cam.focusDoodleId
+          // Resolve the exact building surface for the focused doodle
+          if (isFocusing && focusedSlot) {
+            const slot = focusedSlot;
+            desiredTargetX = slot.center[0];
+            desiredTargetY = slot.center[1];
+            desiredTargetZ = slot.center[2];
+
+            const isRoof = slot.normal[1] > 0.5;
+            const focusElapsed = nowSec - cam.focusStartSec;
+            const droneDrift = Math.sin(focusElapsed * 0.7) * 0.22;
+            const desiredYaw = isRoof
+              ? cam.yaw + rawDt * 0.2
+              : Math.atan2(slot.normal[0], slot.normal[2]) + 0.14 + droneDrift;
+            const desiredDist = Math.max(
+              0.18,
+              Math.min(0.48, Math.sqrt(slot.wallArea) * 4.5 + 0.12)
             );
-            if (entIdx >= 0) {
-              const focusedEntity = entityList[entIdx];
-              // Prefer exact user-picked surface, then buildingId match, then auto-assigned slot
-              const pinnedSlot = focusedEntity.doodle.surface
-                ? focusedEntity.doodle.surface
-                : focusedEntity.doodle.buildingId
-                ? city.muralSlots.find(
-                    (s) => s.buildingId === focusedEntity.doodle.buildingId
-                  )
-                : undefined;
-              const slot =
-                pinnedSlot ?? city.muralSlots[entIdx % city.muralSlots.length];
-              desiredTargetX = slot.center[0];
-              desiredTargetY = slot.center[1];
-              desiredTargetZ = slot.center[2];
+            desiredElevRad = ((isRoof ? 66 : 18) * Math.PI) / 180;
 
-              const isRoof = slot.normal[1] > 0.5;
-              const focusElapsed = nowSec - cam.focusStartSec;
-              const droneDrift = Math.sin(focusElapsed * 0.7) * 0.22;
-              const desiredYaw = isRoof
-                ? cam.yaw + rawDt * 0.2
-                : Math.atan2(slot.normal[0], slot.normal[2]) + 0.14 + droneDrift;
-              const desiredDist = Math.max(
-                0.18,
-                Math.min(0.48, Math.sqrt(slot.wallArea) * 4.5 + 0.12)
-              );
-              desiredElevRad = ((isRoof ? 66 : 18) * Math.PI) / 180;
-
-              const camLerp = Math.min(1, rawDt * 4.2);
-              cam.yaw += shortestAngleDelta(cam.yaw, desiredYaw) * camLerp;
-              cam.dist += (desiredDist - cam.dist) * camLerp;
-              cam.elevRad += (desiredElevRad - cam.elevRad) * camLerp;
-              cam.targetX += (desiredTargetX - cam.targetX) * camLerp;
-              cam.targetY += (desiredTargetY - cam.targetY) * camLerp;
-              cam.targetZ += (desiredTargetZ - cam.targetZ) * camLerp;
-            }
-            // Note: if entIdx < 0 (new doodle not yet synced into entitiesRef), keep focusDoodleId alive!
-          } else {
+            const camLerp = Math.min(1, rawDt * 4.2);
+            cam.yaw += shortestAngleDelta(cam.yaw, desiredYaw) * camLerp;
+            cam.dist += (desiredDist - cam.dist) * camLerp;
+            cam.elevRad += (desiredElevRad - cam.elevRad) * camLerp;
+            cam.targetX += (desiredTargetX - cam.targetX) * camLerp;
+            cam.targetY += (desiredTargetY - cam.targetY) * camLerp;
+            cam.targetZ += (desiredTargetZ - cam.targetZ) * camLerp;
+          } else if (!isFocusing) {
             if (cam.focusDoodleId !== null && nowSec >= cam.focusUntilSec) {
               cam.focusDoodleId = null;
             }
@@ -2665,39 +2779,7 @@ export default function WebGLCanvas({
             }
           }
 
-          // 3D. Animated Doodle Murals on Real Wheaton Building Walls
-          // 1) User-picked exact surfaces (grouped by wallId so multiple murals on the same wall cycle!)
-          const surfaceGroups = new Map<
-            string,
-            { surface: MuralSurface; entities: SpriteEntity[] }
-          >();
-          // 2) Building-ID pinned doodles (from dropdown)
-          const pinnedByBuilding = new Map<string, SpriteEntity[]>();
-          const unassignedEntities: SpriteEntity[] = [];
-
-          for (const ent of entityList) {
-            if (ent.doodle.surface) {
-              const wId = ent.doodle.surface.wallId;
-              const existing = surfaceGroups.get(wId);
-              if (existing) {
-                existing.entities.push(ent);
-              } else {
-                surfaceGroups.set(wId, {
-                  surface: ent.doodle.surface,
-                  entities: [ent],
-                });
-              }
-            } else if (ent.doodle.buildingId) {
-              const arr = pinnedByBuilding.get(ent.doodle.buildingId) ?? [];
-              arr.push(ent);
-              pinnedByBuilding.set(ent.doodle.buildingId, arr);
-            } else {
-              unassignedEntities.push(ent);
-            }
-          }
-          const fallbackPool =
-            unassignedEntities.length > 0 ? unassignedEntities : entityList;
-
+          // 3D. Render Animated Doodle Murals on Real Wheaton Building Surfaces
           const hits: {
             doodle: Doodle;
             sx: number;
@@ -2706,83 +2788,6 @@ export default function WebGLCanvas({
             depth: number;
           }[] = [];
           const isPicking = propsRef.current.pickingBuilding;
-
-          // Build unified list of mural render jobs: all exact user-picked surfaces + ambient hero walls
-          const muralJobs: {
-            slot: {
-              bl: [number, number, number];
-              br: [number, number, number];
-              tl: [number, number, number];
-              tr: [number, number, number];
-              center: [number, number, number];
-              wallArea: number;
-            };
-            entity: SpriteEntity;
-            cycleAlpha: number;
-          }[] = [];
-
-          const CYCLE_SECONDS = 4.5;
-          const pickFromGroup = (
-            group: SpriteEntity[]
-          ): { entity: SpriteEntity; cycleAlpha: number } => {
-            const focusedPinned =
-              isFocusing && cam.focusDoodleId
-                ? group.find((p) => p.doodle.id === cam.focusDoodleId)
-                : undefined;
-            if (focusedPinned) {
-              return { entity: focusedPinned, cycleAlpha: 1.0 };
-            }
-            if (group.length === 1) {
-              return { entity: group[0], cycleAlpha: 1.0 };
-            }
-            const cyclePos = simTime / CYCLE_SECONDS;
-            const cycleIdx = Math.floor(cyclePos) % group.length;
-            const frac = cyclePos - Math.floor(cyclePos);
-            const fadeIn = Math.min(1, frac / 0.12);
-            const fadeOut = Math.min(1, (1 - frac) / 0.12);
-            return {
-              entity: group[cycleIdx],
-              cycleAlpha: Math.max(0.15, Math.min(fadeIn, fadeOut)),
-            };
-          };
-
-          // A) Exact raycast-picked surfaces (guaranteed to render on the exact wall clicked!)
-          const pickedWallBuildingIds = new Set<string>();
-          for (const { surface, entities } of surfaceGroups.values()) {
-            pickedWallBuildingIds.add(surface.buildingId);
-            const chosen = pickFromGroup(entities);
-            muralJobs.push({
-              slot: surface,
-              entity: chosen.entity,
-              cycleAlpha: chosen.cycleAlpha,
-            });
-          }
-
-          // B) Ambient & dropdown-pinned downtown hero facades
-          if (entityList.length > 0 && city.muralSlots.length > 0) {
-            let autoCounter = 0;
-            for (let mIdx = 0; mIdx < city.muralSlots.length; mIdx++) {
-              const slot = city.muralSlots[mIdx];
-              // Skip if this building already has an exact user-picked wall mural so we don't overlap it
-              if (pickedWallBuildingIds.has(slot.buildingId)) continue;
-              const pinned = pinnedByBuilding.get(slot.buildingId);
-              if (pinned && pinned.length > 0) {
-                const chosen = pickFromGroup(pinned);
-                muralJobs.push({
-                  slot,
-                  entity: chosen.entity,
-                  cycleAlpha: chosen.cycleAlpha,
-                });
-              } else {
-                muralJobs.push({
-                  slot,
-                  entity: fallbackPool[autoCounter % fallbackPool.length],
-                  cycleAlpha: 1.0,
-                });
-                autoCounter++;
-              }
-            }
-          }
 
           if (muralJobs.length > 0) {
             gl.depthMask(false); // keep depth test ON so buildings occlude murals, don't write transparent depth
@@ -2834,8 +2839,13 @@ export default function WebGLCanvas({
                 }
               }
 
-              const isSelected = selId === d.id;
-              const isHov = !isPicking && (topHovered === d.id || isSelected);
+              const isPrimarySelected =
+                selId === d.id && doodlePrimarySlot.get(d.id) === slot;
+              const isHov =
+                !isPicking &&
+                (slot === focusedSlot ||
+                  isPrimarySelected ||
+                  topHovered === d.id);
               const highlight = isHov ? 1.0 : 0.0;
 
               // Subtle breathing/pop scale on the wall mural
@@ -2894,10 +2904,10 @@ export default function WebGLCanvas({
             gl.depthMask(true);
           }
 
-          // 3E. Glowing surface highlight preview when picking any building wall on the 3D map
+          // 3E. Glowing surface highlight (Pick Surface hover, selected surface, OR newly submitted spotlight!)
           const previewSurface = isPicking
             ? hoveredSurfaceRef.current
-            : propsRef.current.selectedSurface;
+            : propsRef.current.selectedSurface ?? focusedSlot;
           if (previewSurface) {
             if (isPicking && hoveredSurfaceRef.current) {
               topHovered = hoveredSurfaceRef.current.wallId;
@@ -2919,18 +2929,27 @@ export default function WebGLCanvas({
             gl.uniformMatrix4fv(cityLineLoc.mvp, false, mvp);
             gl.bindBuffer(gl.ARRAY_BUFFER, cityMuralBuffer);
 
-            // Translucent cyan fill on the hovered/picked wall
-            const fillVerts = new Float32Array([
-              ...bl, ...br, ...tr,
-              ...bl, ...tr, ...tl,
-            ]);
-            gl.bufferData(gl.ARRAY_BUFFER, fillVerts, gl.DYNAMIC_DRAW);
-            gl.enableVertexAttribArray(cityLineLoc.pos);
-            gl.vertexAttribPointer(cityLineLoc.pos, 3, gl.FLOAT, false, 0, 0);
-            gl.uniform4f(cityLineLoc.color, 0.22, 0.78, 0.98, isPicking ? 0.55 : 0.25);
-            gl.drawArrays(gl.TRIANGLES, 0, 6);
+            const isSpotlight = !isPicking && previewSurface === focusedSlot;
+            // Translucent fill only when picking/previewing a surface (keep spotlight mural crisp!)
+            if (!isSpotlight) {
+              const fillVerts = new Float32Array([
+                ...bl, ...br, ...tr,
+                ...bl, ...tr, ...tl,
+              ]);
+              gl.bufferData(gl.ARRAY_BUFFER, fillVerts, gl.DYNAMIC_DRAW);
+              gl.enableVertexAttribArray(cityLineLoc.pos);
+              gl.vertexAttribPointer(cityLineLoc.pos, 3, gl.FLOAT, false, 0, 0);
+              gl.uniform4f(
+                cityLineLoc.color,
+                0.22,
+                0.78,
+                0.98,
+                isPicking ? 0.55 : 0.25
+              );
+              gl.drawArrays(gl.TRIANGLES, 0, 6);
+            }
 
-            // Crisp glowing border around the wall surface
+            // Crisp glowing border around the wall/roof surface
             const borderVerts = new Float32Array([
               ...bl, ...br,
               ...br, ...tr,
@@ -2938,7 +2957,14 @@ export default function WebGLCanvas({
               ...tl, ...bl,
             ]);
             gl.bufferData(gl.ARRAY_BUFFER, borderVerts, gl.DYNAMIC_DRAW);
-            gl.uniform4f(cityLineLoc.color, 0.55, 0.92, 1.0, 0.95);
+            gl.enableVertexAttribArray(cityLineLoc.pos);
+            gl.vertexAttribPointer(cityLineLoc.pos, 3, gl.FLOAT, false, 0, 0);
+            if (isSpotlight) {
+              const pulse = 0.7 + 0.3 * Math.sin(nowSec * 6.0);
+              gl.uniform4f(cityLineLoc.color, 1.0, 0.88, 0.32, pulse);
+            } else {
+              gl.uniform4f(cityLineLoc.color, 0.55, 0.92, 1.0, 0.95);
+            }
             gl.drawArrays(gl.LINES, 0, 8);
             gl.depthMask(true);
           }
@@ -2955,25 +2981,14 @@ export default function WebGLCanvas({
           for (let i = pending.length - 1; i >= 0; i--) {
             const job = pending[i];
             if (nowSec < job.triggerAtSec) continue;
-            const entIdx = entityList.findIndex(
-              (e) => e.doodle.id === job.doodleId
-            );
+            const slot = doodlePrimarySlot.get(job.doodleId);
             // If doodle hasn't synced yet, wait briefly (up to 4s) before discarding
-            if (entIdx < 0) {
+            if (!slot) {
               if (nowSec - job.triggerAtSec > 4.0) pending.splice(i, 1);
               continue;
             }
-            const targetEnt = entityList[entIdx];
-            const slot = targetEnt.doodle.surface
-              ? targetEnt.doodle.surface
-              : targetEnt.doodle.buildingId
-              ? city.muralSlots.find(
-                  (s) => s.buildingId === targetEnt.doodle.buildingId
-                ) ?? city.muralSlots[entIdx % city.muralSlots.length]
-              : city.muralSlots[entIdx % city.muralSlots.length];
 
-            if (slot) {
-              const bx = slot.center[0] + job.offsetX;
+            const bx = slot.center[0] + job.offsetX;
               const by = slot.center[1] + job.offsetY;
               const bz = slot.center[2] + job.offsetZ;
               const [ar, ag, ab] = hexToRgb(job.accentHex);
@@ -3002,7 +3017,6 @@ export default function WebGLCanvas({
                   b: useWhite ? 0.92 : useAccent ? ab : alt[2],
                 });
               }
-            }
             pending.splice(i, 1);
           }
 
