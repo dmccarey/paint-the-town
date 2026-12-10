@@ -73,12 +73,14 @@ export interface CityPoi {
 }
 
 export interface CityMeshData {
-  // Interleaved [x, y, z, shade] triangles for building walls & roofs
+  // Interleaved [x, y, z, shade, buildingIdx] triangles for building walls & roofs
   solidVerts: Float32Array;
   solidCount: number;
-  // [x, y, z] line segments for building roof/corner outlines
+  // Interleaved [x, y, z, buildingIdx] line segments for building roof/corner outlines
   edgeVerts: Float32Array;
   edgeCount: number;
+  // Maps OSM buildingId -> numeric buildingIdx used in GPU shaders
+  buildingIndexMap: Map<string, number>;
   // [x, y, z] line segments for downtown Wheaton streets
   roadVerts: Float32Array;
   roadCount: number;
@@ -186,6 +188,7 @@ export function buildWheatonCityMesh(raw: WheatonCityRaw): CityMeshData {
   const candidateSlots: CityMuralSlot[] = [];
   const allWalls: CityWallRecord[] = [];
   const allRoofs: CityRoofRecord[] = [];
+  const buildingIndexMap = new Map<string, number>();
   const poiCandidates: {
     id: string;
     name: string;
@@ -203,8 +206,13 @@ export function buildWheatonCityMesh(raw: WheatonCityRaw): CityMeshData {
   const sunX = 0.55 / sunLen;
   const sunZ = 0.42 / sunLen;
 
+  let nextBuildingIdx = 0;
+
   for (const b of raw.buildings) {
     if (!b.polygon || b.polygon.length < 3) continue;
+
+    const bIdx = nextBuildingIdx++;
+    buildingIndexMap.set(b.id, bIdx);
 
     // Ensure CCW in (east, north)
     const poly: [number, number][] =
@@ -220,9 +228,9 @@ export function buildWheatonCityMesh(raw: WheatonCityRaw): CityMeshData {
       const p1 = poly[i1];
       const p2 = poly[i2];
       solid.push(
-        p0[0], h, -p0[1], roofShade,
-        p1[0], h, -p1[1], roofShade,
-        p2[0], h, -p2[1], roofShade
+        p0[0], h, -p0[1], roofShade, bIdx,
+        p1[0], h, -p1[1], roofShade, bIdx,
+        p2[0], h, -p2[1], roofShade, bIdx
       );
     }
 
@@ -303,16 +311,16 @@ export function buildWheatonCityMesh(raw: WheatonCityRaw): CityMeshData {
 
       // Wall quad (2 triangles)
       solid.push(
-        x0, 0, z0, wallShade,
-        x1, 0, z1, wallShade,
-        x1, h, z1, wallShade,
-        x0, 0, z0, wallShade,
-        x1, h, z1, wallShade,
-        x0, h, z0, wallShade
+        x0, 0, z0, wallShade, bIdx,
+        x1, 0, z1, wallShade, bIdx,
+        x1, h, z1, wallShade, bIdx,
+        x0, 0, z0, wallShade, bIdx,
+        x1, h, z1, wallShade, bIdx,
+        x0, h, z0, wallShade, bIdx
       );
 
-      // Rooftop perimeter edge
-      edges.push(x0, h + 0.0006, z0, x1, h + 0.0006, z1);
+      // Rooftop perimeter edge (with buildingIdx for solo-extrusion shader)
+      edges.push(x0, h + 0.0006, z0, bIdx, x1, h + 0.0006, z1, bIdx);
 
       // Record every exterior wall for 3D raycast surface picking
       if (wallLen >= 0.004 && h >= 0.008) {
@@ -333,11 +341,11 @@ export function buildWheatonCityMesh(raw: WheatonCityRaw): CityMeshData {
 
       // Candidate mural wall (prominent exterior facades across Wheaton)
       if (wallLen >= 0.014 && h >= 0.014) {
-        // Keep mural comfortably inset and generously sized on the facade
-        const muralH = h * 0.86;
-        const maxMuralW = Math.min(wallLen * 0.88, muralH * 1.65);
-        const padT = (1 - maxMuralW / wallLen) * 0.5;
-        const yBot = h * 0.07;
+        // Span the full side of the building with a slight clean inset
+        const muralH = h * 0.92;
+        const maxMuralW = wallLen * 0.94;
+        const padT = 0.03;
+        const yBot = h * 0.04;
         const yTop = yBot + muralH;
         const offset = 0.0022; // offset outward along normal to avoid z-fighting
 
@@ -424,9 +432,10 @@ export function buildWheatonCityMesh(raw: WheatonCityRaw): CityMeshData {
 
   return {
     solidVerts: new Float32Array(solid),
-    solidCount: solid.length / 4,
+    solidCount: solid.length / 5,
     edgeVerts: new Float32Array(edges),
-    edgeCount: edges.length / 3,
+    edgeCount: edges.length / 4,
+    buildingIndexMap,
     roadVerts: new Float32Array(roads),
     roadCount: roads.length / 3,
     boundaryVerts: new Float32Array(boundary),
@@ -456,19 +465,16 @@ export function raycastCitySurfaces(
   rayOrigin: [number, number, number],
   rayDir: [number, number, number],
   walls: CityWallRecord[],
-  roofs: CityRoofRecord[]
+  roofs?: CityRoofRecord[]
 ): MuralSurface | null {
+  void roofs;
   const [ox, oy, oz] = rayOrigin;
   const [rx, ry, rz] = rayDir;
 
   let bestT = Infinity;
   let bestWall: CityWallRecord | null = null;
-  let bestU = 0.5;
-  let bestRoof: CityRoofRecord | null = null;
-  let bestRoofHitX = 0;
-  let bestRoofHitZ = 0;
 
-  // 1. Intersect all exterior building walls
+  // Intersect exterior building walls only (roofs are excluded from mural selection)
   for (let i = 0; i < walls.length; i++) {
     const w = walls[i];
     const denom = rx * w.nx + rz * w.nz;
@@ -487,73 +493,18 @@ export function raycastCitySurfaces(
 
     bestT = t;
     bestWall = w;
-    bestU = u;
-    bestRoof = null;
-  }
-
-  // 2. Intersect all building rooftops (when looking downward)
-  if (ry < -1e-5) {
-    for (let i = 0; i < roofs.length; i++) {
-      const r = roofs[i];
-      const t = (r.h - oy) / ry;
-      if (t <= 0.015 || t >= bestT) continue;
-
-      const hx = ox + t * rx;
-      if (hx < r.minX || hx > r.maxX) continue;
-      const hz = oz + t * rz;
-      if (hz < r.minZ || hz > r.maxZ) continue;
-
-      if (!pointInPoly2D(hx, hz, r.polyXZ)) continue;
-
-      bestT = t;
-      bestRoof = r;
-      bestRoofHitX = hx;
-      bestRoofHitZ = hz;
-      bestWall = null;
-    }
-  }
-
-  if (bestRoof) {
-    const r = bestRoof;
-    const spanX = r.maxX - r.minX;
-    const spanZ = r.maxZ - r.minZ;
-    const half = Math.max(0.008, Math.min(0.095, Math.min(spanX, spanZ) * 0.4));
-    // Clamp mural center inside roof bounding box
-    const cx =
-      spanX > half * 2
-        ? Math.max(r.minX + half, Math.min(r.maxX - half, bestRoofHitX))
-        : (r.minX + r.maxX) * 0.5;
-    const cz =
-      spanZ > half * 2
-        ? Math.max(r.minZ + half, Math.min(r.maxZ - half, bestRoofHitZ))
-        : (r.minZ + r.maxZ) * 0.5;
-    const y = r.h + 0.0025;
-
-    return {
-      wallId: r.roofId,
-      buildingId: r.buildingId,
-      buildingName: r.buildingName,
-      tl: [cx - half, y, cz - half],
-      tr: [cx + half, y, cz - half],
-      bl: [cx - half, y, cz + half],
-      br: [cx + half, y, cz + half],
-      center: [cx, y, cz],
-      normal: [0, 1, 0],
-      wallArea: half * 2 * (half * 2),
-    };
   }
 
   if (!bestWall) return null;
 
   const w = bestWall;
-  const muralH = w.h * 0.88;
-  const muralW = Math.min(w.len * 0.9, muralH * 1.65);
-  const halfFrac = (muralW / w.len) * 0.5;
-  const centerU = Math.min(1 - halfFrac, Math.max(halfFrac, bestU));
-  const uRight = centerU - halfFrac;
-  const uLeft = centerU + halfFrac;
+  const muralH = w.h * 0.92;
+  const muralW = w.len * 0.94;
+  const padT = 0.03;
+  const uRight = padT;
+  const uLeft = 1 - padT;
 
-  const yBot = w.h * 0.06;
+  const yBot = w.h * 0.04;
   const yTop = yBot + muralH;
   const offset = 0.0025;
 
@@ -578,6 +529,60 @@ export function raycastCitySurfaces(
     normal: [w.nx, 0, w.nz],
     wallArea: muralW * muralH,
   };
+}
+
+/**
+ * Checks if any other building wall or roof blocks the line of sight from `eye` to `target`.
+ */
+export function isLineOfSightBlocked(
+  eye: [number, number, number],
+  target: [number, number, number],
+  ignoreBuildingId: string | undefined,
+  walls: CityWallRecord[],
+  roofs: CityRoofRecord[]
+): boolean {
+  const dx = target[0] - eye[0];
+  const dy = target[1] - eye[1];
+  const dz = target[2] - eye[2];
+  const maxDist = Math.hypot(dx, dy, dz);
+  if (maxDist < 0.01) return false;
+
+  const rx = dx / maxDist;
+  const ry = dy / maxDist;
+  const rz = dz / maxDist;
+  const limitT = maxDist - 0.008;
+  const [ox, oy, oz] = eye;
+
+  for (let i = 0; i < walls.length; i++) {
+    const w = walls[i];
+    if (ignoreBuildingId && w.buildingId === ignoreBuildingId) continue;
+    const denom = rx * w.nx + rz * w.nz;
+    if (Math.abs(denom) < 1e-5) continue;
+    const t = ((w.x0 - ox) * w.nx + (w.z0 - oz) * w.nz) / denom;
+    if (t <= 0.005 || t >= limitT) continue;
+    const hy = oy + t * ry;
+    if (hy < 0 || hy > w.h) continue;
+    const hx = ox + t * rx;
+    const hz = oz + t * rz;
+    const u = ((hx - w.x0) * w.dx + (hz - w.z0) * w.dz) / (w.len * w.len);
+    if (u >= 0 && u <= 1) return true;
+  }
+
+  if (Math.abs(ry) > 1e-5) {
+    for (let i = 0; i < roofs.length; i++) {
+      const r = roofs[i];
+      if (ignoreBuildingId && r.buildingId === ignoreBuildingId) continue;
+      const t = (r.h - oy) / ry;
+      if (t <= 0.005 || t >= limitT) continue;
+      const hx = ox + t * rx;
+      if (hx < r.minX || hx > r.maxX) continue;
+      const hz = oz + t * rz;
+      if (hz < r.minZ || hz > r.maxZ) continue;
+      if (pointInPoly2D(hx, hz, r.polyXZ)) return true;
+    }
+  }
+
+  return false;
 }
 
 // Exact same projection used to build public/data/wheaton-buildings.json

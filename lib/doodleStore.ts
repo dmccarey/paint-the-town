@@ -7,7 +7,6 @@ import {
   S3Client,
 } from "@aws-sdk/client-s3";
 import type { CreateDoodlePayload, Doodle } from "./types";
-import { getSeedDoodles } from "./seedDoodles";
 
 const DATA_DIR = path.join(process.cwd(), "data");
 const DATA_FILE = path.join(DATA_DIR, "doodles.json");
@@ -72,10 +71,10 @@ async function readS3Index(bucket: string, region: string): Promise<Doodle[]> {
     }
   }
 
-  // First run: seed S3 index with starter doodles
-  const seeds = getSeedDoodles();
-  await writeS3Index(bucket, region, seeds);
-  return seeds;
+  // First run: start with an empty mural index
+  const empty: Doodle[] = [];
+  await writeS3Index(bucket, region, empty);
+  return empty;
 }
 
 async function writeS3Index(
@@ -104,14 +103,14 @@ async function ensureLocalLoaded(): Promise<Doodle[]> {
   try {
     const raw = await fs.readFile(DATA_FILE, "utf-8");
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) {
+    if (Array.isArray(parsed)) {
       memoryStore = parsed;
       return memoryStore;
     }
   } catch {
-    // initialize with seed doodles
+    // start empty
   }
-  memoryStore = getSeedDoodles();
+  memoryStore = [];
   await persistLocal(memoryStore);
   return memoryStore;
 }
@@ -227,13 +226,13 @@ export async function deleteDoodle(id: string): Promise<boolean> {
 }
 
 export async function resetDoodles(): Promise<Doodle[]> {
-  const seeds = getSeedDoodles();
+  const empty: Doodle[] = [];
   const s3 = getS3Config();
   if (s3) {
-    await writeS3Index(s3.bucket, s3.region, seeds);
-    return [...seeds];
+    await writeS3Index(s3.bucket, s3.region, empty);
+    return [];
   }
-  memoryStore = seeds;
-  await persistLocal(seeds);
-  return [...seeds];
+  memoryStore = empty;
+  await persistLocal(empty);
+  return [];
 }

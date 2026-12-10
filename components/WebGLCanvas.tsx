@@ -13,6 +13,7 @@ import type {
 } from "@/lib/types";
 import {
   buildWheatonCityMesh,
+  isLineOfSightBlocked,
   projectWheatonLonLat,
   raycastCitySurfaces,
   type CityMeshData,
@@ -35,6 +36,7 @@ interface WebGLCanvasProps {
   whiteFlashUntil: number;
   pitch3D: number; // degrees 0..55
   cloudsEnabled: boolean;
+  cloudBoost?: boolean;
   poisEnabled: boolean;
   selectedDoodleId: string | null;
   nudgeSignal: { id: string; seq: number } | null;
@@ -46,6 +48,8 @@ interface WebGLCanvasProps {
   } | null;
   pickingBuilding: boolean;
   suppressAutoRotate: boolean;
+  tourActive?: boolean;
+  scenicSpot?: { x: number; z: number; dist: number; elevDeg: number } | null;
   selectedSurface: MuralSurface | null;
   onSelectDoodle: (doodle: Doodle | null) => void;
   onPickSurface: (surface: MuralSurface) => void;
@@ -574,14 +578,35 @@ const CYL_LINE_FRAGMENT_SHADER = `
 const CITY_SOLID_VERTEX_SHADER = `
   attribute vec3 a_pos;
   attribute float a_shade;
+  attribute float a_bIdx;
   uniform mat4 u_mvp;
+  uniform float u_soloIdx;
+  uniform float u_otherScale;
   varying float v_shade;
   varying float v_height;
 
   void main() {
-    gl_Position = u_mvp * vec4(a_pos, 1.0);
-    v_shade = a_shade;
-    v_height = a_pos.y;
+    float isSolo = step(abs(a_bIdx - u_soloIdx), 0.5);
+    float yScale = mix(u_otherScale, 1.0, isSolo);
+    vec3 pos = vec3(a_pos.x, a_pos.y * yScale, a_pos.z);
+    gl_Position = u_mvp * vec4(pos, 1.0);
+    v_shade = mix(a_shade * 0.72, a_shade, mix(u_otherScale, 1.0, isSolo));
+    v_height = pos.y;
+  }
+`;
+
+const CITY_EDGE_VERTEX_SHADER = `
+  attribute vec3 a_pos;
+  attribute float a_bIdx;
+  uniform mat4 u_mvp;
+  uniform float u_soloIdx;
+  uniform float u_otherScale;
+
+  void main() {
+    float isSolo = step(abs(a_bIdx - u_soloIdx), 0.5);
+    float yScale = mix(u_otherScale, 1.0, isSolo);
+    vec3 pos = vec3(a_pos.x, a_pos.y * yScale, a_pos.z);
+    gl_Position = u_mvp * vec4(pos, 1.0);
   }
 `;
 
@@ -752,10 +777,11 @@ const CLOUD_FRAGMENT_SHADER = `
     vec3 cloudCol = mix(cShadow, cMid, smoothstep(0.24, 0.62, c2));
     cloudCol = mix(cloudCol, cTop, smoothstep(0.54, 0.86, c1 * 0.52 + c2 * 0.58));
 
-    // Keep center more open so Wheaton buildings & murals stay clearly visible beneath
+    // Keep center slightly more open during interactive browsing, fuller when cloud density is boosted
     float radial = smoothstep(0.18, 1.25, length(v_ndc * vec2(0.85, 0.95)));
-    float frameLift = mix(0.52, 1.08, radial);
-    float alpha = clamp(totalCloud * u_density * 0.46 * frameLift, 0.0, 0.58);
+    float centerOpen = mix(0.52, 0.88, clamp((u_density - 0.8) * 1.4, 0.0, 1.0));
+    float frameLift = mix(centerOpen, 1.12, radial);
+    float alpha = clamp(totalCloud * u_density * 0.48 * frameLift, 0.0, 0.74);
 
     if (alpha < 0.004) discard;
     gl_FragColor = vec4(cloudCol, alpha);
@@ -944,7 +970,7 @@ function buildCityMvp(
   // Perspective matrix (44 deg vertical FOV)
   const fov = (44 * Math.PI) / 180;
   const f = 1 / Math.tan(fov / 2);
-  const near = 0.015;
+  const near = 0.008;
   const far = 24.0;
   const nf = 1 / (near - far);
 
@@ -1128,6 +1154,7 @@ export default function WebGLCanvas({
   whiteFlashUntil,
   pitch3D,
   cloudsEnabled,
+  cloudBoost = false,
   poisEnabled,
   selectedDoodleId,
   nudgeSignal,
@@ -1136,6 +1163,8 @@ export default function WebGLCanvas({
   cityNavSignal,
   pickingBuilding,
   suppressAutoRotate,
+  tourActive = false,
+  scenicSpot = null,
   selectedSurface,
   onSelectDoodle,
   onPickSurface,
@@ -1162,8 +1191,8 @@ export default function WebGLCanvas({
   const cityLoadingRef = useRef(false);
   const cityCameraRef = useRef({
     yaw: 0.45,
-    elevRad: (38 * Math.PI) / 180,
-    dist: 2.95,
+    elevRad: (32 * Math.PI) / 180,
+    dist: 2.05,
     targetX: 0,
     targetY: 0.03,
     targetZ: 0,
@@ -1173,10 +1202,22 @@ export default function WebGLCanvas({
     dragMoved: false,
     userMovedCamera: false,
     lastUserInteractSec: 0,
+    // Kinetic pan inertia (Mapbox-style smooth glide on release)
+    velX: 0,
+    velZ: 0,
+    // Smooth double-tap zoom target
+    zoomAnimUntilSec: 0,
+    zoomAnimDist: 2.05,
+    zoomAnimTargetX: 0,
+    zoomAnimTargetZ: 0,
     // Cinematic focus-on-building state
     focusDoodleId: null as string | null,
     focusStartSec: 0,
     focusUntilSec: 0,
+    // Cached unobstructed (yaw, elevRad) for current focusDoodleId
+    focusResolvedId: null as string | null,
+    focusBaseYaw: 0,
+    focusElevRad: (14 * Math.PI) / 180,
   });
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(
     new Map()
@@ -1186,7 +1227,12 @@ export default function WebGLCanvas({
     angle: number;
     midX: number;
     midY: number;
+    twistUnlocked: boolean;
+    accumAngle: number;
   } | null>(null);
+  const lastTapRef = useRef<{ timeMs: number; x: number; y: number } | null>(
+    null
+  );
   const cityHitsRef = useRef<
     { doodle: Doodle; sx: number; sy: number; r: number; depth: number }[]
   >([]);
@@ -1213,10 +1259,13 @@ export default function WebGLCanvas({
     whiteFlashUntil,
     pitch3D,
     cloudsEnabled,
+    cloudBoost,
     poisEnabled,
     selectedDoodleId,
     pickingBuilding,
     suppressAutoRotate,
+    tourActive,
+    scenicSpot,
     selectedSurface,
     onSelectDoodle,
     onPickSurface,
@@ -1234,10 +1283,13 @@ export default function WebGLCanvas({
       whiteFlashUntil,
       pitch3D,
       cloudsEnabled,
+      cloudBoost,
       poisEnabled,
       selectedDoodleId,
       pickingBuilding,
       suppressAutoRotate,
+      tourActive,
+      scenicSpot,
       selectedSurface,
       onSelectDoodle,
       onPickSurface,
@@ -1253,10 +1305,13 @@ export default function WebGLCanvas({
     whiteFlashUntil,
     pitch3D,
     cloudsEnabled,
+    cloudBoost,
     poisEnabled,
     selectedDoodleId,
     pickingBuilding,
     suppressAutoRotate,
+    tourActive,
+    scenicSpot,
     selectedSurface,
     onSelectDoodle,
     onPickSurface,
@@ -1437,6 +1492,7 @@ export default function WebGLCanvas({
     if (!focusDoodleSignal) return;
     const nowSec = performance.now() / 1000;
     cityCameraRef.current.focusDoodleId = focusDoodleSignal.id;
+    cityCameraRef.current.focusResolvedId = null;
     cityCameraRef.current.focusStartSec = nowSec;
     cityCameraRef.current.focusUntilSec = nowSec + 6.5;
     cityCameraRef.current.userMovedCamera = false;
@@ -1494,8 +1550,8 @@ export default function WebGLCanvas({
       cam.targetX = 0;
       cam.targetY = 0.03;
       cam.targetZ = 0;
-      cam.dist = 2.95;
-      cam.elevRad = (38 * Math.PI) / 180;
+      cam.dist = 2.05;
+      cam.elevRad = (32 * Math.PI) / 180;
       cam.userMovedCamera = false;
     }
   }, [cityNavSignal]);
@@ -1694,6 +1750,11 @@ export default function WebGLCanvas({
       CITY_SOLID_VERTEX_SHADER,
       CITY_SOLID_FRAGMENT_SHADER
     );
+    const cityEdgeProgram = createProgram(
+      gl,
+      CITY_EDGE_VERTEX_SHADER,
+      CITY_LINE_FRAGMENT_SHADER
+    );
     const cityLineProgram = createProgram(
       gl,
       CITY_LINE_VERTEX_SHADER,
@@ -1722,6 +1783,7 @@ export default function WebGLCanvas({
       !cylSpriteProgram ||
       !cylLineProgram ||
       !citySolidProgram ||
+      !cityEdgeProgram ||
       !cityLineProgram ||
       !cityMuralProgram ||
       !cityPointProgram ||
@@ -1861,9 +1923,21 @@ export default function WebGLCanvas({
     const citySolidLoc = {
       pos: gl.getAttribLocation(citySolidProgram, "a_pos"),
       shade: gl.getAttribLocation(citySolidProgram, "a_shade"),
+      bIdx: gl.getAttribLocation(citySolidProgram, "a_bIdx"),
       mvp: gl.getUniformLocation(citySolidProgram, "u_mvp"),
+      soloIdx: gl.getUniformLocation(citySolidProgram, "u_soloIdx"),
+      otherScale: gl.getUniformLocation(citySolidProgram, "u_otherScale"),
       baseColor: gl.getUniformLocation(citySolidProgram, "u_baseColor"),
       roofColor: gl.getUniformLocation(citySolidProgram, "u_roofColor"),
+    };
+
+    const cityEdgeLoc = {
+      pos: gl.getAttribLocation(cityEdgeProgram, "a_pos"),
+      bIdx: gl.getAttribLocation(cityEdgeProgram, "a_bIdx"),
+      mvp: gl.getUniformLocation(cityEdgeProgram, "u_mvp"),
+      soloIdx: gl.getUniformLocation(cityEdgeProgram, "u_soloIdx"),
+      otherScale: gl.getUniformLocation(cityEdgeProgram, "u_otherScale"),
+      color: gl.getUniformLocation(cityEdgeProgram, "u_color"),
     };
 
     const cityLineLoc = {
@@ -2021,6 +2095,7 @@ export default function WebGLCanvas({
     let currentPitch = (propsRef.current.pitch3D * Math.PI) / 180;
     let currentWhiteFlash = 0;
     let currentCloudDensity = propsRef.current.cloudsEnabled ? 0.72 : 0;
+    let otherBuildingsScale = 1.0;
 
     const frame = (ts: number) => {
       rafId = requestAnimationFrame(frame);
@@ -2037,6 +2112,7 @@ export default function WebGLCanvas({
         whiteFlashUntil: wFlashUntil,
         pitch3D: targetPitchDeg,
         cloudsEnabled: cEnabled,
+        cloudBoost: cBoost,
         selectedDoodleId: selId,
       } = propsRef.current;
 
@@ -2060,9 +2136,15 @@ export default function WebGLCanvas({
         (targetWhite - currentWhiteFlash) *
         Math.min(1, rawDt * (targetWhite > 0.5 ? 10.0 : 4.5));
 
-      const targetCloud = cEnabled && lMode === "city" ? 0.78 : cEnabled ? 0.42 : 0;
+      const targetCloud = !cEnabled
+        ? 0
+        : cBoost
+        ? 1.45
+        : lMode === "city"
+        ? 0.78
+        : 0.42;
       currentCloudDensity +=
-        (targetCloud - currentCloudDensity) * Math.min(1, rawDt * 2.5);
+        (targetCloud - currentCloudDensity) * Math.min(1, rawDt * 2.2);
 
       // ---------- 1. RENDER AMBIENT BACKDROP ----------
       gl.disable(gl.BLEND);
@@ -2285,6 +2367,7 @@ export default function WebGLCanvas({
           // Build unified mural assignments FIRST so camera focus, highlight, rendering, and fireworks
           // all target the exact same building surface 100% of the time!
           type RenderSlot = {
+            buildingId: string;
             bl: [number, number, number];
             br: [number, number, number];
             tl: [number, number, number];
@@ -2321,8 +2404,6 @@ export default function WebGLCanvas({
               unassignedEntities.push(ent);
             }
           }
-          const fallbackPool =
-            unassignedEntities.length > 0 ? unassignedEntities : entityList;
 
           const CYCLE_SECONDS = 4.5;
           const pickFromGroup = (
@@ -2373,7 +2454,7 @@ export default function WebGLCanvas({
             }
           }
 
-          // B) Ambient & building-ID pinned facades
+          // B) Building-ID pinned facades & 1-to-1 auto-placement for unassigned doodles (no cloning)
           if (entityList.length > 0 && city.muralSlots.length > 0) {
             let autoCounter = 0;
             for (let mIdx = 0; mIdx < city.muralSlots.length; mIdx++) {
@@ -2392,8 +2473,8 @@ export default function WebGLCanvas({
                     doodlePrimarySlot.set(ent.doodle.id, slot);
                   }
                 }
-              } else {
-                const ent = fallbackPool[autoCounter % fallbackPool.length];
+              } else if (autoCounter < unassignedEntities.length) {
+                const ent = unassignedEntities[autoCounter];
                 muralJobs.push({
                   slot,
                   entity: ent,
@@ -2428,15 +2509,95 @@ export default function WebGLCanvas({
 
             const isRoof = slot.normal[1] > 0.5;
             const focusElapsed = nowSec - cam.focusStartSec;
-            const droneDrift = Math.sin(focusElapsed * 0.7) * 0.22;
+
+            // Compute exact perspective distance so the mural fills ~55-65% of the screen
+            const muralW = Math.hypot(
+              slot.br[0] - slot.bl[0],
+              slot.br[1] - slot.bl[1],
+              slot.br[2] - slot.bl[2]
+            );
+            const muralH = Math.hypot(
+              slot.tl[0] - slot.bl[0],
+              slot.tl[1] - slot.bl[1],
+              slot.tl[2] - slot.bl[2]
+            );
+            const vpAspect = width / Math.max(1, height);
+            const distForH = muralH * 2.25;
+            const distForW = muralW / Math.max(0.35, 0.52 * vpAspect);
+            const desiredDist = Math.max(
+              0.055,
+              Math.min(0.55, Math.max(distForH, distForW) * 1.15)
+            );
+
+            // Pick an unobstructed camera angle once per focused mural so neighboring buildings never block it
+            if (cam.focusResolvedId !== cam.focusDoodleId) {
+              const baseWallYaw = isRoof
+                ? cam.yaw
+                : Math.atan2(slot.normal[0], slot.normal[2]);
+
+              // Ordered from most cinematic front-on street view to progressively higher/angled clear views
+              const candidates: [number, number][] = isRoof
+                ? [
+                    [0, 68],
+                    [0.6, 72],
+                    [-0.6, 72],
+                    [0, 80],
+                  ]
+                : [
+                    [0.06, 14],
+                    [-0.06, 14],
+                    [0.32, 16],
+                    [-0.32, 16],
+                    [0.58, 20],
+                    [-0.58, 20],
+                    [0.08, 28],
+                    [0.38, 30],
+                    [-0.38, 30],
+                    [0.08, 42],
+                    [0.42, 44],
+                    [-0.42, 44],
+                    [0.08, 58],
+                    [0.08, 72],
+                  ];
+
+              let chosenYaw = baseWallYaw + (isRoof ? 0 : 0.06);
+              let chosenElev = ((isRoof ? 68 : 14) * Math.PI) / 180;
+
+              for (const [yawOff, elevDeg] of candidates) {
+                const testYaw = baseWallYaw + yawOff;
+                const testElev = (elevDeg * Math.PI) / 180;
+                const eye: [number, number, number] = [
+                  slot.center[0] +
+                    Math.sin(testYaw) * Math.cos(testElev) * desiredDist,
+                  slot.center[1] + Math.sin(testElev) * desiredDist,
+                  slot.center[2] +
+                    Math.cos(testYaw) * Math.cos(testElev) * desiredDist,
+                ];
+                if (
+                  !isLineOfSightBlocked(
+                    eye,
+                    slot.center,
+                    slot.buildingId,
+                    city.allWalls,
+                    city.allRoofs
+                  )
+                ) {
+                  chosenYaw = testYaw;
+                  chosenElev = testElev;
+                  break;
+                }
+              }
+
+              cam.focusResolvedId = cam.focusDoodleId;
+              cam.focusBaseYaw = chosenYaw;
+              cam.focusElevRad = chosenElev;
+            }
+
+            const droneDrift = isRoof ? 0 : Math.sin(focusElapsed * 0.65) * 0.08;
             const desiredYaw = isRoof
               ? cam.yaw + rawDt * 0.2
-              : Math.atan2(slot.normal[0], slot.normal[2]) + 0.14 + droneDrift;
-            const desiredDist = Math.max(
-              0.18,
-              Math.min(0.48, Math.sqrt(slot.wallArea) * 4.5 + 0.12)
-            );
-            desiredElevRad = ((isRoof ? 66 : 18) * Math.PI) / 180;
+              : cam.focusBaseYaw + droneDrift;
+            desiredElevRad = cam.focusElevRad;
 
             const camLerp = Math.min(1, rawDt * 4.2);
             cam.yaw += shortestAngleDelta(cam.yaw, desiredYaw) * camLerp;
@@ -2455,22 +2616,50 @@ export default function WebGLCanvas({
               propsRef.current.pickingBuilding ||
               propsRef.current.suppressAutoRotate ||
               nowSec - cam.lastUserInteractSec < 4.5;
+
+            // Smooth Mapbox-style kinetic pan inertia after finger/mouse release
+            if (!isDragging && (Math.abs(cam.velX) > 1e-4 || Math.abs(cam.velZ) > 1e-4)) {
+              cam.targetX = Math.max(-2.2, Math.min(2.2, cam.targetX + cam.velX * rawDt));
+              cam.targetZ = Math.max(-2.2, Math.min(2.2, cam.targetZ + cam.velZ * rawDt));
+              const friction = Math.pow(0.018, rawDt);
+              cam.velX *= friction;
+              cam.velZ *= friction;
+            }
+
+            // Smooth Mapbox-style double-tap zoom-in ease
+            if (!isDragging && nowSec < cam.zoomAnimUntilSec) {
+              const zLerp = Math.min(1, rawDt * 9.0);
+              cam.dist += (cam.zoomAnimDist - cam.dist) * zLerp;
+              cam.targetX += (cam.zoomAnimTargetX - cam.targetX) * zLerp;
+              cam.targetZ += (cam.zoomAnimTargetZ - cam.targetZ) * zLerp;
+            }
+
             if (!userInteracting) {
               cam.yaw += dt * 0.14;
             }
-            // Only snap back to origin after an auto-focus showcase ends — never fight manual panning!
-            if (!cam.userMovedCamera && !isDragging) {
+            const activeScenic = propsRef.current.scenicSpot;
+            if (activeScenic && !userInteracting) {
+              // Smoothly glide into scenic low-zoom neighborhood orbit
+              const scenicLerp = Math.min(1, rawDt * 1.45);
+              cam.targetX += (activeScenic.x - cam.targetX) * scenicLerp;
+              cam.targetY += (0.04 - cam.targetY) * scenicLerp;
+              cam.targetZ += (activeScenic.z - cam.targetZ) * scenicLerp;
+              cam.dist += (activeScenic.dist - cam.dist) * scenicLerp;
+              const scenicElev = (activeScenic.elevDeg * Math.PI) / 180;
+              cam.elevRad += (scenicElev - cam.elevRad) * scenicLerp;
+            } else if (!cam.userMovedCamera && !isDragging) {
+              // Only snap back to origin after an auto-focus showcase ends — never fight manual panning!
               const returnLerp = Math.min(1, rawDt * 2.6);
               cam.elevRad += (desiredElevRad - cam.elevRad) * returnLerp;
               cam.targetX += (desiredTargetX - cam.targetX) * returnLerp;
               cam.targetY += (desiredTargetY - cam.targetY) * returnLerp;
               cam.targetZ += (desiredTargetZ - cam.targetZ) * returnLerp;
               if (
-                cam.dist < 2.2 &&
+                cam.dist < 1.85 &&
                 cam.focusUntilSec > 0 &&
                 nowSec - cam.focusUntilSec < 3.5
               ) {
-                cam.dist += (2.95 - cam.dist) * returnLerp;
+                cam.dist += (2.05 - cam.dist) * returnLerp;
               }
             }
           }
@@ -2662,14 +2851,28 @@ export default function WebGLCanvas({
             }
           }
 
+          // Solo-extrusion state during idle tour: flatten all other buildings smoothly to ground footprints
+          const isSoloTour = Boolean(propsRef.current.tourActive && focusedSlot);
+          const soloBuildingIdx =
+            isSoloTour && focusedSlot
+              ? city.buildingIndexMap.get(focusedSlot.buildingId) ?? -1
+              : -1;
+          const targetOtherScale = soloBuildingIdx >= 0 ? 0.02 : 1.0;
+          otherBuildingsScale +=
+            (targetOtherScale - otherBuildingsScale) * Math.min(1, rawDt * 4.8);
+
           // 3B. Extruded 3D Downtown Wheaton buildings
           gl.useProgram(citySolidProgram);
           gl.bindBuffer(gl.ARRAY_BUFFER, citySolidBuffer);
           gl.enableVertexAttribArray(citySolidLoc.pos);
-          gl.vertexAttribPointer(citySolidLoc.pos, 3, gl.FLOAT, false, 16, 0);
+          gl.vertexAttribPointer(citySolidLoc.pos, 3, gl.FLOAT, false, 20, 0);
           gl.enableVertexAttribArray(citySolidLoc.shade);
-          gl.vertexAttribPointer(citySolidLoc.shade, 1, gl.FLOAT, false, 16, 12);
+          gl.vertexAttribPointer(citySolidLoc.shade, 1, gl.FLOAT, false, 20, 12);
+          gl.enableVertexAttribArray(citySolidLoc.bIdx);
+          gl.vertexAttribPointer(citySolidLoc.bIdx, 1, gl.FLOAT, false, 20, 16);
           gl.uniformMatrix4fv(citySolidLoc.mvp, false, mvp);
+          gl.uniform1f(citySolidLoc.soloIdx, soloBuildingIdx);
+          gl.uniform1f(citySolidLoc.otherScale, otherBuildingsScale);
           if (theme === "paper") {
             gl.uniform3f(citySolidLoc.baseColor, 0.84, 0.81, 0.77);
             gl.uniform3f(citySolidLoc.roofColor, 0.93, 0.91, 0.88);
@@ -2682,23 +2885,29 @@ export default function WebGLCanvas({
           }
           gl.drawArrays(gl.TRIANGLES, 0, city.solidCount);
 
-          // 3C. Architectural building roofline & corner outlines
+          // 3C. Architectural building roofline outlines (flatten in sync with solo-tour mode)
           if (city.edgeCount > 0) {
-            gl.useProgram(cityLineProgram);
+            gl.useProgram(cityEdgeProgram);
             gl.bindBuffer(gl.ARRAY_BUFFER, cityEdgeBuffer);
-            gl.enableVertexAttribArray(cityLineLoc.pos);
-            gl.vertexAttribPointer(cityLineLoc.pos, 3, gl.FLOAT, false, 0, 0);
-            gl.uniformMatrix4fv(cityLineLoc.mvp, false, mvp);
+            gl.enableVertexAttribArray(cityEdgeLoc.pos);
+            gl.vertexAttribPointer(cityEdgeLoc.pos, 3, gl.FLOAT, false, 16, 0);
+            gl.enableVertexAttribArray(cityEdgeLoc.bIdx);
+            gl.vertexAttribPointer(cityEdgeLoc.bIdx, 1, gl.FLOAT, false, 16, 12);
+            gl.uniformMatrix4fv(cityEdgeLoc.mvp, false, mvp);
+            gl.uniform1f(cityEdgeLoc.soloIdx, soloBuildingIdx);
+            gl.uniform1f(cityEdgeLoc.otherScale, otherBuildingsScale);
             if (theme === "paper") {
-              gl.uniform4f(cityLineLoc.color, 0.25, 0.22, 0.2, 0.22);
+              gl.uniform4f(cityEdgeLoc.color, 0.25, 0.22, 0.2, 0.22);
             } else {
-              gl.uniform4f(cityLineLoc.color, 0.55, 0.78, 1.0, 0.24);
+              gl.uniform4f(cityEdgeLoc.color, 0.55, 0.78, 1.0, 0.24);
             }
             gl.drawArrays(gl.LINES, 0, city.edgeCount);
           }
 
           // 3C-2. Vertical 3D POI stem lines rising from large landmark rooftops & local businesses
-          const showPois = propsRef.current.poisEnabled;
+          // Automatically hidden during solo-building Tour mode for a clean, uncluttered stage
+          const showPois =
+            propsRef.current.poisEnabled && !propsRef.current.tourActive;
           if (showPois && city.poiStemCount > 0) {
             gl.useProgram(cityLineProgram);
             gl.bindBuffer(gl.ARRAY_BUFFER, cityPoiStemBuffer);
@@ -2803,6 +3012,14 @@ export default function WebGLCanvas({
             for (let jIdx = 0; jIdx < muralJobs.length; jIdx++) {
               const { slot, entity, cycleAlpha } = muralJobs[jIdx];
               if (!entity.ready || !entity.texture) continue;
+              // During solo-building tour, only display murals on the extruded spotlight building
+              if (
+                soloBuildingIdx >= 0 &&
+                focusedSlot &&
+                slot.buildingId !== focusedSlot.buildingId
+              ) {
+                continue;
+              }
 
               const d = entity.doodle;
               const t = simTime * d.speed;
@@ -3707,6 +3924,7 @@ export default function WebGLCanvas({
       gl.deleteProgram(cylSpriteProgram);
       gl.deleteProgram(cylLineProgram);
       gl.deleteProgram(citySolidProgram);
+      gl.deleteProgram(cityEdgeProgram);
       gl.deleteProgram(cityLineProgram);
       gl.deleteProgram(cityMuralProgram);
       gl.deleteProgram(cityPointProgram);
@@ -3714,6 +3932,18 @@ export default function WebGLCanvas({
       glRef.current = null;
     };
   }, []);
+
+  const intersectGround = (
+    screenX: number,
+    screenY: number
+  ): [number, number] | null => {
+    const { width, height } = sizeRef.current;
+    const ray = getCityCameraRay(screenX, screenY, width, height, cityCameraRef.current);
+    if (ray.dir[1] >= -0.025) return null;
+    const t = -ray.origin[1] / ray.dir[1];
+    if (t <= 0 || t > 18) return null;
+    return [ray.origin[0] + t * ray.dir[0], ray.origin[2] + t * ray.dir[2]];
+  };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (propsRef.current.layoutMode !== "city") return;
@@ -3732,9 +3962,12 @@ export default function WebGLCanvas({
     cam.lastUserInteractSec = performance.now() / 1000;
     cam.focusDoodleId = null;
     cam.focusUntilSec = 0;
+    cam.zoomAnimUntilSec = 0;
+    cam.velX = 0;
+    cam.velZ = 0;
 
     if (activePointersRef.current.size >= 2) {
-      // Two-finger pinch-to-zoom + twist-to-rotate + pan
+      // Two-finger Mapbox gesture: pinch-zoom + twist-rotate + two-finger vertical tilt
       const pts = Array.from(activePointersRef.current.values());
       const p0 = pts[0];
       const p1 = pts[1];
@@ -3743,18 +3976,56 @@ export default function WebGLCanvas({
         angle: Math.atan2(p1.y - p0.y, p1.x - p0.x),
         midX: (p0.x + p1.x) * 0.5,
         midY: (p0.y + p1.y) * 0.5,
+        twistUnlocked: false,
+        accumAngle: 0,
       };
       cam.dragMode = "pinch";
       cam.dragMoved = true;
       cam.userMovedCamera = true;
+      lastTapRef.current = null;
       return;
     }
 
-    // Single pointer: Right-click or Shift/Ctrl/Meta + drag = Orbit & Tilt; Left-click/touch = Pan
+    // Double-tap to zoom in smoothly toward the tapped point (touch devices, when not picking a wall)
+    if (e.pointerType === "touch" && !propsRef.current.pickingBuilding) {
+      const nowMs = performance.now();
+      const prevTap = lastTapRef.current;
+      if (
+        prevTap &&
+        nowMs - prevTap.timeMs < 320 &&
+        Math.hypot(px - prevTap.x, py - prevTap.y) < 36
+      ) {
+        const gPt = intersectGround(px, py);
+        const newDist = Math.max(0.16, cam.dist * 0.52);
+        cam.zoomAnimDist = newDist;
+        if (gPt) {
+          const factor = 1 - newDist / cam.dist;
+          cam.zoomAnimTargetX = Math.max(
+            -2.2,
+            Math.min(2.2, cam.targetX + (gPt[0] - cam.targetX) * factor)
+          );
+          cam.zoomAnimTargetZ = Math.max(
+            -2.2,
+            Math.min(2.2, cam.targetZ + (gPt[1] - cam.targetZ) * factor)
+          );
+        } else {
+          cam.zoomAnimTargetX = cam.targetX;
+          cam.zoomAnimTargetZ = cam.targetZ;
+        }
+        cam.zoomAnimUntilSec = nowMs / 1000 + 0.35;
+        cam.userMovedCamera = true;
+        cam.dragMoved = true;
+        lastTapRef.current = null;
+        return;
+      }
+      lastTapRef.current = { timeMs: nowMs, x: px, y: py };
+    }
+
+    // Single pointer: Right-click or Shift/Ctrl/Meta + drag = Orbit & Tilt; Left-click/touch = 1:1 Ground Pan
     cam.dragMode =
       e.button === 2 || e.shiftKey || e.ctrlKey || e.metaKey ? "orbit" : "pan";
-    cam.lastX = e.clientX;
-    cam.lastY = e.clientY;
+    cam.lastX = px;
+    cam.lastY = py;
     cam.dragMoved = false;
   };
 
@@ -3775,10 +4046,11 @@ export default function WebGLCanvas({
     if (activePointersRef.current.size === 1) {
       // Seamlessly continue panning with the remaining finger without jumping
       const remaining = Array.from(activePointersRef.current.values())[0];
-      const rect = e.currentTarget.getBoundingClientRect();
       cam.dragMode = "pan";
-      cam.lastX = rect.left + remaining.x;
-      cam.lastY = rect.top + remaining.y;
+      cam.lastX = remaining.x;
+      cam.lastY = remaining.y;
+      cam.velX = 0;
+      cam.velZ = 0;
     } else if (activePointersRef.current.size === 0) {
       cam.dragMode = "none";
     }
@@ -3802,7 +4074,7 @@ export default function WebGLCanvas({
       const cam = cityCameraRef.current;
       cam.lastUserInteractSec = performance.now() / 1000;
 
-      // Two-finger pinch zoom + twist rotate + midpoint pan
+      // Two-finger Mapbox gestures: pinch-zoom anchored to midpoint + twist-rotate + vertical tilt
       if (activePointersRef.current.size >= 2 && pinchRef.current) {
         const pts = Array.from(activePointersRef.current.values());
         const p0 = pts[0];
@@ -3813,56 +4085,56 @@ export default function WebGLCanvas({
         const newMidY = (p0.y + p1.y) * 0.5;
 
         const prev = pinchRef.current;
-        const { width, height } = sizeRef.current;
 
-        // 1) Pinch zoom toward midpoint between fingers
+        // Ground point under previous midpoint stays anchored under new midpoint
+        const prevGround = intersectGround(prev.midX, prev.midY);
+
+        // 1) Pinch zoom
         const oldCamDist = cam.dist;
         const zoomRatio = prev.dist / newPinchDist;
         const newCamDist = Math.min(5.6, Math.max(0.16, oldCamDist * zoomRatio));
-
-        const ray = getCityCameraRay(newMidX, newMidY, width, height, cam);
-        if (ray.dir[1] < -0.02) {
-          const t = -ray.origin[1] / ray.dir[1];
-          if (t > 0 && t < 16) {
-            const gx = ray.origin[0] + t * ray.dir[0];
-            const gz = ray.origin[2] + t * ray.dir[2];
-            const factor = 1 - newCamDist / oldCamDist;
-            cam.targetX = Math.max(
-              -2.2,
-              Math.min(2.2, cam.targetX + (gx - cam.targetX) * factor)
-            );
-            cam.targetZ = Math.max(
-              -2.2,
-              Math.min(2.2, cam.targetZ + (gz - cam.targetZ) * factor)
-            );
-          }
-        }
         cam.dist = newCamDist;
 
-        // 2) Two-finger midpoint pan
-        const mdx = newMidX - prev.midX;
-        const mdy = newMidY - prev.midY;
-        const panScale = cam.dist * 0.00145;
-        const cosY = Math.cos(cam.yaw);
-        const sinY = Math.sin(cam.yaw);
-        cam.targetX = Math.max(
-          -2.2,
-          Math.min(2.2, cam.targetX + (-mdx * cosY - mdy * sinY) * panScale)
-        );
-        cam.targetZ = Math.max(
-          -2.2,
-          Math.min(2.2, cam.targetZ + (mdx * sinY - mdy * cosY) * panScale)
-        );
-
-        // 3) Two-finger twist to rotate camera yaw
+        // 2) Two-finger twist to rotate bearing (with small deadzone so pure pinches stay steady)
         const dAngle = shortestAngleDelta(prev.angle, newAngle);
-        cam.yaw -= dAngle;
+        prev.accumAngle += Math.abs(dAngle);
+        if (!prev.twistUnlocked && prev.accumAngle > 0.14) {
+          prev.twistUnlocked = true;
+        }
+        if (prev.twistUnlocked) {
+          cam.yaw -= dAngle;
+        }
+
+        // 3) Two-finger parallel vertical drag to tilt pitch (when fingers aren't pinching hard)
+        const mdy = newMidY - prev.midY;
+        const mdx = newMidX - prev.midX;
+        const distChangeFrac = Math.abs(newPinchDist - prev.dist) / Math.max(20, prev.dist);
+        if (distChangeFrac < 0.035 && Math.abs(mdy) > Math.abs(mdx) * 1.35) {
+          const nextElev = cam.elevRad + mdy * 0.0055;
+          cam.elevRad = Math.min(
+            (82 * Math.PI) / 180,
+            Math.max((10 * Math.PI) / 180, nextElev)
+          );
+        } else if (prevGround) {
+          // Exact 1:1 ground anchor lock under the pinch midpoint!
+          const nextGround = intersectGround(newMidX, newMidY);
+          if (nextGround) {
+            const gxDiff = prevGround[0] - nextGround[0];
+            const gzDiff = prevGround[1] - nextGround[1];
+            if (Math.hypot(gxDiff, gzDiff) < 0.8) {
+              cam.targetX = Math.max(-2.2, Math.min(2.2, cam.targetX + gxDiff));
+              cam.targetZ = Math.max(-2.2, Math.min(2.2, cam.targetZ + gzDiff));
+            }
+          }
+        }
 
         pinchRef.current = {
           dist: newPinchDist,
           angle: newAngle,
           midX: newMidX,
           midY: newMidY,
+          twistUnlocked: prev.twistUnlocked,
+          accumAngle: prev.accumAngle,
         };
         cam.dragMoved = true;
         cam.userMovedCamera = true;
@@ -3870,11 +4142,12 @@ export default function WebGLCanvas({
       }
 
       if (cam.dragMode !== "none" && cam.dragMode !== "pinch") {
-        const dx = e.clientX - cam.lastX;
-        const dy = e.clientY - cam.lastY;
+        const dx = mx - cam.lastX;
+        const dy = my - cam.lastY;
         if (Math.hypot(dx, dy) > 2) {
           cam.dragMoved = true;
           cam.userMovedCamera = true;
+          lastTapRef.current = null;
         }
         if (cam.dragMode === "orbit") {
           cam.yaw -= dx * 0.007;
@@ -3884,21 +4157,29 @@ export default function WebGLCanvas({
             Math.max((10 * Math.PI) / 180, nextElev)
           );
         } else {
-          // Smooth ground-plane pan aligned with camera yaw
-          const panScale = cam.dist * 0.00145;
-          const cosY = Math.cos(cam.yaw);
-          const sinY = Math.sin(cam.yaw);
-          cam.targetX = Math.max(
-            -2.2,
-            Math.min(2.2, cam.targetX + (-dx * cosY - dy * sinY) * panScale)
-          );
-          cam.targetZ = Math.max(
-            -2.2,
-            Math.min(2.2, cam.targetZ + (dx * sinY - dy * cosY) * panScale)
-          );
+          // Exact 1:1 ground-plane grab (the point under your finger stays glued to your finger!)
+          const gPrev = intersectGround(cam.lastX, cam.lastY);
+          const gCurr = intersectGround(mx, my);
+          let stepX = 0;
+          let stepZ = 0;
+          if (gPrev && gCurr && Math.hypot(gPrev[0] - gCurr[0], gPrev[1] - gCurr[1]) < 0.8) {
+            stepX = gPrev[0] - gCurr[0];
+            stepZ = gPrev[1] - gCurr[1];
+          } else {
+            const panScale = cam.dist * 0.00145;
+            const cosY = Math.cos(cam.yaw);
+            const sinY = Math.sin(cam.yaw);
+            stepX = (-dx * cosY - dy * sinY) * panScale;
+            stepZ = (dx * sinY - dy * cosY) * panScale;
+          }
+          cam.targetX = Math.max(-2.2, Math.min(2.2, cam.targetX + stepX));
+          cam.targetZ = Math.max(-2.2, Math.min(2.2, cam.targetZ + stepZ));
+          // Track smoothed pan velocity for Mapbox-style kinetic glide on release
+          cam.velX = cam.velX * 0.55 + (stepX * 50) * 0.45;
+          cam.velZ = cam.velZ * 0.55 + (stepZ * 50) * 0.45;
         }
-        cam.lastX = e.clientX;
-        cam.lastY = e.clientY;
+        cam.lastX = mx;
+        cam.lastY = my;
         return;
       }
     }

@@ -1,15 +1,21 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   App as AntdApp,
   Button,
   ConfigProvider,
   theme as antdTheme,
 } from "antd";
-import { EditOutlined, EnvironmentOutlined } from "@ant-design/icons";
+import {
+  AppstoreOutlined,
+  EditOutlined,
+  EnvironmentOutlined,
+  GlobalOutlined,
+} from "@ant-design/icons";
 import WebGLCanvas from "./WebGLCanvas";
 import DoodleStudioDrawer from "./DoodleStudioDrawer";
+import SubmissionsGridView from "./SubmissionsGridView";
 import WheatonMarquee, { WheatonLogoSvg } from "./WheatonMarquee";
 import type {
   CreateDoodlePayload,
@@ -17,9 +23,27 @@ import type {
   MuralSurface,
 } from "@/lib/types";
 
-function CrowdCanvasContent() {
+interface ScenicSpot {
+  x: number;
+  z: number;
+  dist: number;
+  elevDeg: number;
+}
+
+// Curated low-zoom scenic viewpoints around Wheaton, MD for ambient idle orbits
+const SCENIC_SPOTS: ScenicSpot[] = [
+  { x: 0.56, z: 0.48, dist: 1.05, elevDeg: 26 }, // Downtown Wheaton Arts District
+  { x: 0.42, z: 0.62, dist: 1.15, elevDeg: 28 }, // Westfield Wheaton & Georgia Ave
+  { x: 0.5, z: -0.58, dist: 1.1, elevDeg: 26 }, // Glenmont Metro Corridor
+  { x: -0.15, z: 0.15, dist: 1.25, elevDeg: 30 }, // Wheaton Central Neighborhoods
+  { x: 0.72, z: 0.12, dist: 1.0, elevDeg: 24 }, // Wheaton Library & Parks
+];
+
+function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "gallery" }) {
   const { message, notification } = AntdApp.useApp();
 
+  const [showLanding, setShowLanding] = useState<boolean>(initialView === "map");
+  const [viewMode, setViewMode] = useState<"map" | "gallery">(initialView);
   const [doodles, setDoodles] = useState<Doodle[]>([]);
   const [studioOpen, setStudioOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -37,16 +61,146 @@ function CrowdCanvasContent() {
     null
   );
   const [pickingBuilding, setPickingBuilding] = useState(false);
+  const [tourState, setTourState] = useState<{
+    doodle: Doodle;
+    index: number;
+    total: number;
+  } | null>(null);
+  const [scenicSpot, setScenicSpot] = useState<ScenicSpot | null>(null);
 
   const seenIdsRef = useRef<Set<string> | null>(null);
   const studioOpenRef = useRef(false);
+  const lastActivityRef = useRef<number>(0);
+  const tourIndexRef = useRef<number>(0);
+  const scenicIndexRef = useRef<number>(0);
+  const idleModeRef = useRef<"none" | "tour" | "scenic">("none");
+
+  const recentDoodles = useMemo(
+    () => [...doodles].sort((a, b) => b.createdAt - a.createdAt).slice(0, 12),
+    [doodles]
+  );
+  const recentDoodlesRef = useRef<Doodle[]>(recentDoodles);
+  useEffect(() => {
+    recentDoodlesRef.current = recentDoodles;
+  }, [recentDoodles]);
 
   useEffect(() => {
-    studioOpenRef.current = studioOpen || pickingBuilding;
-  }, [studioOpen, pickingBuilding]);
+    studioOpenRef.current =
+      showLanding || studioOpen || pickingBuilding || viewMode === "gallery";
+    if (showLanding || studioOpen || pickingBuilding || viewMode === "gallery") {
+      idleModeRef.current = "none";
+      lastActivityRef.current = Date.now();
+    }
+  }, [showLanding, studioOpen, pickingBuilding, viewMode]);
+
+  // Track user interaction so idle tour & scenic drift pause immediately on any input
+  useEffect(() => {
+    lastActivityRef.current = Date.now();
+    const markActive = () => {
+      lastActivityRef.current = Date.now();
+      if (idleModeRef.current !== "none") {
+        idleModeRef.current = "none";
+        setTourState(null);
+        setScenicSpot(null);
+      }
+    };
+    window.addEventListener("pointerdown", markActive, { passive: true });
+    window.addEventListener("wheel", markActive, { passive: true });
+    window.addEventListener("keydown", markActive);
+    window.addEventListener("touchstart", markActive, { passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", markActive);
+      window.removeEventListener("wheel", markActive);
+      window.removeEventListener("keydown", markActive);
+      window.removeEventListener("touchstart", markActive);
+    };
+  }, []);
+
+  // Alternating idle exhibition loop:
+  // - Part of the time: solo-building Mural Tour (up to 3 stops, 6.5s each)
+  // - Rest of the time: slow low-zoom scenic orbits across different Wheaton neighborhoods (2 spots, 12s each)
+  useEffect(() => {
+    const IDLE_MS = 10_000;
+    const TOUR_STEP_MS = 6_500;
+    const SCENIC_STEP_MS = 12_000;
+    const TOUR_STOPS_PER_CYCLE = 3;
+    const SCENIC_STOPS_PER_CYCLE = 2;
+
+    let lastStepAt = 0;
+    let phaseStopsRemaining = 0;
+
+    const tick = () => {
+      if (studioOpenRef.current) return;
+      const now = Date.now();
+      if (now - lastActivityRef.current < IDLE_MS) return;
+
+      const list = recentDoodlesRef.current;
+
+      // Start a fresh idle cycle (begin with scenic drift if no doodles yet, otherwise tour)
+      if (idleModeRef.current === "none") {
+        if (list.length > 0) {
+          idleModeRef.current = "tour";
+          phaseStopsRemaining = Math.min(TOUR_STOPS_PER_CYCLE, list.length);
+        } else {
+          idleModeRef.current = "scenic";
+          phaseStopsRemaining = SCENIC_STOPS_PER_CYCLE;
+        }
+        lastStepAt = 0;
+      }
+
+      const stepDuration =
+        idleModeRef.current === "tour" ? TOUR_STEP_MS : SCENIC_STEP_MS;
+      if (lastStepAt !== 0 && now - lastStepAt < stepDuration) return;
+
+      // Switch phases when current phase's stops finish
+      if (phaseStopsRemaining <= 0) {
+        if (idleModeRef.current === "tour") {
+          idleModeRef.current = "scenic";
+          phaseStopsRemaining = SCENIC_STOPS_PER_CYCLE;
+        } else if (list.length > 0) {
+          idleModeRef.current = "tour";
+          phaseStopsRemaining = Math.min(TOUR_STOPS_PER_CYCLE, list.length);
+        } else {
+          phaseStopsRemaining = SCENIC_STOPS_PER_CYCLE;
+        }
+      }
+
+      lastStepAt = now;
+      phaseStopsRemaining -= 1;
+
+      if (idleModeRef.current === "tour" && list.length > 0) {
+        const idx = tourIndexRef.current % list.length;
+        const target = list[idx];
+        tourIndexRef.current = (idx + 1) % list.length;
+
+        setScenicSpot(null);
+        setTourState({ doodle: target, index: idx + 1, total: list.length });
+        setSelectedDoodleId(target.id);
+        setFocusDoodleSignal((prev) => ({
+          id: target.id,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      } else {
+        const sIdx = scenicIndexRef.current % SCENIC_SPOTS.length;
+        scenicIndexRef.current = (sIdx + 1) % SCENIC_SPOTS.length;
+        setTourState(null);
+        setScenicSpot(SCENIC_SPOTS[sIdx]);
+      }
+    };
+
+    const interval = setInterval(tick, 500);
+    return () => clearInterval(interval);
+  }, []);
 
   const celebrateDoodle = useCallback(
     (doodle: Doodle, isRemote: boolean) => {
+      // Pause tour & scenic drift so the new submission gets full spotlight
+      lastActivityRef.current = Date.now();
+      idleModeRef.current = "none";
+      tourIndexRef.current = 0;
+      setTourState(null);
+      setScenicSpot(null);
+
       setSelectedDoodleId(doodle.id);
       setFireworksSignal((prev) => ({
         id: doodle.id,
@@ -159,56 +313,175 @@ function CrowdCanvasContent() {
 
   return (
     <div className="relative w-screen h-dvh overflow-hidden select-none">
-      {/* Fullscreen 3D Wheaton Map */}
-      <WebGLCanvas
-        doodles={doodles}
-        paused={false}
-        globalSpeed={1.0}
-        backdropTheme="midnight"
-        mouseMode="none"
-        layoutMode="city"
-        filterMode="none"
-        whiteFlashUntil={0}
-        pitch3D={0}
-        cloudsEnabled={true}
-        poisEnabled={true}
-        selectedDoodleId={selectedDoodleId}
-        nudgeSignal={null}
-        focusDoodleSignal={focusDoodleSignal}
-        fireworksSignal={fireworksSignal}
-        cityNavSignal={null}
-        pickingBuilding={pickingBuilding}
-        suppressAutoRotate={studioOpen || submitting}
-        selectedSurface={selectedSurface}
-        onSelectDoodle={(d) => setSelectedDoodleId(d ? d.id : null)}
-        onBuildingsLoaded={() => {}}
-        onPickSurface={(surface) => {
-          setSelectedSurface(surface);
-          setPickingBuilding(false);
-          setStudioOpen(true);
-          message.success(`Surface selected on ${surface.buildingName}`);
-        }}
-      />
-
-      {/* Occasional Large WHEATON Logo Marquee */}
-      <WheatonMarquee hidden={studioOpen || pickingBuilding} />
-
-      {/* Top-Left Brand Lockup: WHEATON Logo + Paint the Town */}
-      <div className="pointer-events-none fixed top-4 left-4 z-20 flex flex-col gap-0.5 select-none">
-        <WheatonLogoSvg className="h-7 sm:h-8 w-auto text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.65)]" />
-        <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-[0.22em] text-sky-300/95 drop-shadow-[0_1px_6px_rgba(0,0,0,0.8)] pl-0.5">
-          Paint the Town
-        </span>
+      {/* Fullscreen 3D Wheaton Map (kept mounted when hidden so WebGL state stays instant) */}
+      <div
+        className="w-full h-full"
+        style={{ display: viewMode === "map" ? "block" : "none" }}
+      >
+        <WebGLCanvas
+          doodles={doodles}
+          paused={viewMode !== "map"}
+          globalSpeed={1.0}
+          backdropTheme="midnight"
+          mouseMode="none"
+          layoutMode="city"
+          filterMode="none"
+          whiteFlashUntil={0}
+          pitch3D={0}
+          cloudsEnabled={true}
+          cloudBoost={showLanding}
+          poisEnabled={!showLanding}
+          selectedDoodleId={selectedDoodleId}
+          nudgeSignal={null}
+          focusDoodleSignal={focusDoodleSignal}
+          fireworksSignal={fireworksSignal}
+          cityNavSignal={null}
+          pickingBuilding={pickingBuilding}
+          suppressAutoRotate={studioOpen || submitting}
+          tourActive={Boolean(
+            tourState && viewMode === "map" && !studioOpen && !pickingBuilding
+          )}
+          scenicSpot={
+            viewMode === "map" && !studioOpen && !pickingBuilding
+              ? scenicSpot
+              : null
+          }
+          selectedSurface={selectedSurface}
+          onSelectDoodle={(d) => setSelectedDoodleId(d ? d.id : null)}
+          onBuildingsLoaded={() => {}}
+          onPickSurface={(surface) => {
+            setSelectedSurface(surface);
+            setPickingBuilding(false);
+            setStudioOpen(true);
+            message.success(`Surface selected on ${surface.buildingName}`);
+          }}
+        />
       </div>
 
-      {/* Single Floating Draw & Submit CTA */}
-      {!pickingBuilding && (
-        <div className="fixed top-4 right-4 z-20">
+      {/* All Submissions Card Gallery View */}
+      {viewMode === "gallery" && (
+        <SubmissionsGridView
+          doodles={doodles}
+          onSelectOnMap={(doodle) => {
+            setViewMode("map");
+            setSelectedDoodleId(doodle.id);
+            setFocusDoodleSignal((prev) => ({
+              id: doodle.id,
+              seq: (prev?.seq ?? 0) + 1,
+            }));
+          }}
+        />
+      )}
+
+      {/* Fullscreen Branded Landing Screen over Live 3D Wheaton Backdrop */}
+      {showLanding && (
+        <div
+          className="fixed inset-0 z-40 flex flex-col items-center justify-center px-6 text-center transition-opacity duration-500"
+          style={{
+            background:
+              "radial-gradient(circle at 50% 45%, rgba(9, 14, 28, 0.22) 0%, rgba(2, 6, 23, 0.48) 100%)",
+            backdropFilter: "blur(1px)",
+          }}
+        >
+          <div className="flex flex-col items-center max-w-2xl">
+            <WheatonLogoSvg className="w-[min(82vw,520px)] h-auto text-white drop-shadow-[0_6px_32px_rgba(56,189,248,0.28)]" />
+            <div className="mt-3 text-sm sm:text-base font-semibold uppercase tracking-[0.34em] text-sky-300">
+              Paint the Town
+            </div>
+            <p className="mt-6 text-base sm:text-lg text-slate-200/90 font-normal">
+              Pick any building in Wheaton and turn its walls into living community art.
+            </p>
+            <div className="mt-8 flex items-center gap-3">
+              <Button
+                type="primary"
+                size="large"
+                icon={<EditOutlined />}
+                onClick={() => {
+                  setShowLanding(false);
+                  setViewMode("map");
+                  setSelectedSurface(null);
+                  setPickingBuilding(true);
+                }}
+                style={{
+                  height: 48,
+                  paddingInline: 28,
+                  fontSize: 15,
+                  fontWeight: 600,
+                  background: "linear-gradient(135deg, #38bdf8, #8b5cf6)",
+                  border: "none",
+                  boxShadow: "0 12px 32px rgba(56, 189, 248, 0.28)",
+                }}
+              >
+                Paint a Building
+              </Button>
+              <Button
+                size="large"
+                onClick={() => setShowLanding(false)}
+                style={{
+                  height: 48,
+                  paddingInline: 24,
+                  fontSize: 15,
+                  backgroundColor: "rgba(15, 23, 42, 0.72)",
+                  borderColor: "rgba(255, 255, 255, 0.2)",
+                  color: "#e2e8f0",
+                }}
+              >
+                Explore Map
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Occasional Large WHEATON Logo Marquee */}
+      <WheatonMarquee
+        hidden={
+          showLanding || studioOpen || pickingBuilding || viewMode === "gallery"
+        }
+      />
+
+      {/* Top-Left Brand Lockup: WHEATON Logo + Paint the Town */}
+      {!showLanding && (
+        <div className="pointer-events-none fixed top-4 left-4 z-20 flex flex-col gap-0.5 select-none">
+          <WheatonLogoSvg className="h-7 sm:h-8 w-auto text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.65)]" />
+          <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-[0.22em] text-sky-300/95 drop-shadow-[0_1px_6px_rgba(0,0,0,0.8)] pl-0.5">
+            Paint the Town
+          </span>
+        </div>
+      )}
+
+      {/* Floating View Switcher + Draw & Submit CTA */}
+      {!showLanding && !pickingBuilding && (
+        <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
+          <Button
+            size="large"
+            icon={
+              viewMode === "gallery" ? (
+                <GlobalOutlined />
+              ) : (
+                <AppstoreOutlined />
+              )
+            }
+            onClick={() =>
+              setViewMode((v) => (v === "gallery" ? "map" : "gallery"))
+            }
+            style={{
+              backgroundColor: "rgba(15, 23, 42, 0.78)",
+              borderColor: "rgba(255, 255, 255, 0.16)",
+              backdropFilter: "blur(10px)",
+            }}
+          >
+            {viewMode === "gallery" ? "Map" : "Submissions"}
+          </Button>
           <Button
             type="primary"
             size="large"
             icon={<EditOutlined />}
-            onClick={() => setStudioOpen(true)}
+            onClick={() => {
+              setViewMode("map");
+              setSelectedSurface(null);
+              setPickingBuilding(true);
+            }}
             style={{
               background: "linear-gradient(135deg, #38bdf8, #8b5cf6)",
               border: "none",
@@ -221,17 +494,63 @@ function CrowdCanvasContent() {
         </div>
       )}
 
-      {/* Minimal Banner when Picking a Wall or Roof on the 3D Map */}
+      {/* Idle Tour Caption Overlay showing Title & Artist of the Spotlighted Mural */}
+      {tourState && !showLanding && viewMode === "map" && !studioOpen && !pickingBuilding && (
+        <div className="pointer-events-none fixed bottom-6 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100vw-2rem)]">
+          <div className="flex items-center gap-3.5 px-4 py-2.5 rounded-2xl border border-white/15 bg-slate-950/80 backdrop-blur-md shadow-2xl">
+            <div className="w-12 h-12 rounded-xl bg-slate-900/90 border border-white/10 flex items-center justify-center shrink-0 overflow-hidden">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={tourState.doodle.imageDataUrl}
+                alt={tourState.doodle.title}
+                className="w-10 h-10 object-contain"
+              />
+            </div>
+            <div className="min-w-0 pr-1">
+              <div className="text-sm sm:text-base font-semibold text-white truncate max-w-[260px] sm:max-w-[360px]">
+                {tourState.doodle.title}
+              </div>
+              <div className="text-xs text-slate-300 truncate max-w-[260px] sm:max-w-[360px]">
+                by {tourState.doodle.artist}
+                {tourState.doodle.buildingName
+                  ? ` · ${tourState.doodle.buildingName}`
+                  : ""}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                {new Date(tourState.doodle.createdAt).toLocaleDateString(
+                  undefined,
+                  { month: "short", day: "numeric", year: "numeric" }
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Step 1 Banner: Pick a Wall or Roof before Opening the Matched Canvas */}
       {pickingBuilding && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-30">
-          <div className="flex items-center gap-3 px-4 py-2 rounded-full border border-sky-400/50 bg-slate-900/90 backdrop-blur-md shadow-xl text-sm text-sky-100">
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100vw-2rem)]">
+          <div className="flex items-center gap-2.5 px-4 py-2 rounded-full border border-sky-400/50 bg-slate-900/90 backdrop-blur-md shadow-xl text-xs sm:text-sm text-sky-100">
             <EnvironmentOutlined style={{ color: "#38bdf8" }} />
-            <span>Click any building wall or roof to place your mural</span>
+            <span className="truncate">
+              Step 1: Click any building wall to match your canvas
+            </span>
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              onClick={() => {
+                setPickingBuilding(false);
+                setSelectedSurface(null);
+                setStudioOpen(true);
+              }}
+            >
+              Skip
+            </Button>
             <Button
               size="small"
               onClick={() => {
                 setPickingBuilding(false);
-                setStudioOpen(true);
               }}
             >
               Cancel
@@ -248,6 +567,7 @@ function CrowdCanvasContent() {
         onClearSurface={() => setSelectedSurface(null)}
         onStartPickOnMap={() => {
           setStudioOpen(false);
+          setViewMode("map");
           setPickingBuilding(true);
         }}
         onClose={() => setStudioOpen(false)}
@@ -257,7 +577,11 @@ function CrowdCanvasContent() {
   );
 }
 
-export default function CrowdCanvasApp() {
+export default function CrowdCanvasApp({
+  initialView = "map",
+}: {
+  initialView?: "map" | "gallery";
+}) {
   return (
     <ConfigProvider
       theme={{
@@ -271,7 +595,7 @@ export default function CrowdCanvasApp() {
       }}
     >
       <AntdApp>
-        <CrowdCanvasContent />
+        <CrowdCanvasContent initialView={initialView} />
       </AntdApp>
     </ConfigProvider>
   );
