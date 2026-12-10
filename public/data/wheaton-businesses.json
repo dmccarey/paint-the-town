@@ -1,0 +1,291 @@
+{
+  "businesses": [
+    {
+      "id": "biz-12365956405",
+      "name": "El Chante Comedor y Fritanga Nica",
+      "category": "nicaraguan",
+      "x": 0.5632,
+      "z": 0.4838
+    },
+    {
+      "id": "biz-4741827338",
+      "name": "Sabor Mixteco",
+      "category": "mexican",
+      "x": 0.5502,
+      "z": 0.4874
+    },
+    {
+      "id": "biz-8063422407",
+      "name": "Chicago Bakery",
+      "category": "bakery",
+      "x": 0.5798,
+      "z": 0.4793
+    },
+    {
+      "id": "biz-8063422409",
+      "name": "La Antigua",
+      "category": "restaurant",
+      "x": 0.5843,
+      "z": 0.4885
+    },
+    {
+      "id": "biz-1093427626",
+      "name": "IHOP",
+      "category": "breakfast;pancake",
+      "x": 0.537,
+      "z": 0.4521
+    },
+    {
+      "id": "biz-13106083472",
+      "name": "Isabel Florist",
+      "category": "florist",
+      "x": 0.5804,
+      "z": 0.5262
+    },
+    {
+      "id": "biz-11137613605",
+      "name": "Paul Kee",
+      "category": "asian;chinese",
+      "x": 0.6041,
+      "z": 0.4687
+    },
+    {
+      "id": "biz-10979539541",
+      "name": "Frank's Burgers",
+      "category": "american;sandwich;burger",
+      "x": 0.5437,
+      "z": 0.5352
+    },
+    {
+      "id": "biz-13106083469",
+      "name": "Filippo’s Italian Specialties",
+      "category": "deli",
+      "x": 0.5819,
+      "z": 0.534
+    },
+    {
+      "id": "biz-12365956406",
+      "name": "District Bistro",
+      "category": "american",
+      "x": 0.5443,
+      "z": 0.5386
+    },
+    {
+      "id": "biz-9117998242",
+      "name": "Moby Dick Sushi",
+      "category": "sushi",
+      "x": 0.5829,
+      "z": 0.539
+    },
+    {
+      "id": "biz-9117998243",
+      "name": "Manny & Olga's",
+      "category": "pizza",
+      "x": 0.5905,
+      "z": 0.5361
+    },
+    {
+      "id": "biz-8063422419",
+      "name": "By Brazil",
+      "category": "restaurant",
+      "x": 0.5939,
+      "z": 0.4278
+    },
+    {
+      "id": "biz-7127088924",
+      "name": "Pan Lourdes Bakery",
+      "category": "bakery",
+      "x": 0.5861,
+      "z": 0.5518
+    },
+    {
+      "id": "biz-11397737801",
+      "name": "Brazilian Place",
+      "category": "restaurant",
+      "x": 0.6048,
+      "z": 0.4298
+    },
+    {
+      "id": "biz-10979531650",
+      "name": "Red Ribbon",
+      "category": "bakery",
+      "x": 0.5599,
+      "z": 0.4124
+    },
+    {
+      "id": "biz-11145428605",
+      "name": "Chuck Levin's Washington Music Center",
+      "category": "musical_instrument",
+      "x": 0.5116,
+      "z": 0.5429
+    },
+    {
+      "id": "biz-6169931785",
+      "name": "Unplugged",
+      "category": "bar",
+      "x": 0.6306,
+      "z": 0.4586
+    },
+    {
+      "id": "biz-8063422412",
+      "name": "O' Padre Cantina",
+      "category": "restaurant",
+      "x": 0.6353,
+      "z": 0.4938
+    },
+    {
+      "id": "biz-341919206",
+      "name": "The Limerick Pub",
+      "category": "pub",
+      "x": 0.6399,
+      "z": 0.4704
+    },
+    {
+      "id": "biz-4719256818",
+      "name": "El Catrachito",
+      "category": "restaurant",
+      "x": 0.6178,
+      "z": 0.4278
+    },
+    {
+      "id": "biz-11225742132",
+      "name": "El Metate",
+      "category": "mexican",
+      "x": 0.6395,
+      "z": 0.5096
+    },
+    {
+      "id": "biz-6169923285",
+      "name": "Legends",
+      "category": "bar",
+      "x": 0.6376,
+      "z": 0.451
+    },
+    {
+      "id": "biz-8063422420",
+      "name": "New Kam Fong",
+      "category": "restaurant",
+      "x": 0.6256,
+      "z": 0.4231
+    },
+    {
+      "id": "biz-93168591",
+      "name": "Ferdinand's",
+      "category": "restaurant",
+      "x": 0.6563,
+      "z": 0.4708
+    },
+    {
+      "id": "biz-10863776715",
+      "name": "Regina's Mediterranean Restaurant",
+      "category": "mediterranean;italian",
+      "x": 0.59,
+      "z": 0.3853
+    },
+    {
+      "id": "biz-13913081901",
+      "name": "Mi La Cay",
+      "category": "vietnamese",
+      "x": 0.6249,
+      "z": 0.3962
+    },
+    {
+      "id": "biz-6516917385",
+      "name": "Nick's Diner",
+      "category": "diner",
+      "x": 0.4438,
+      "z": 0.4715
+    },
+    {
+      "id": "biz-7057400285",
+      "name": "Los Chorros",
+      "category": "restaurant",
+      "x": 0.588,
+      "z": 0.3445
+    },
+    {
+      "id": "biz-10979494185",
+      "name": "Ren's Ramen",
+      "category": "japanese",
+      "x": 0.7369,
+      "z": 0.4101
+    },
+    {
+      "id": "biz-13094931302",
+      "name": "Ruan Thai",
+      "category": "thai",
+      "x": 0.7377,
+      "z": 0.4071
+    },
+    {
+      "id": "biz-6712917284",
+      "name": "Express",
+      "category": "clothes",
+      "x": 0.4312,
+      "z": 0.6676
+    },
+    {
+      "id": "biz-6712926386",
+      "name": "American Eagle Outfitters",
+      "category": "clothes",
+      "x": 0.4401,
+      "z": 0.6891
+    },
+    {
+      "id": "biz-6517158685",
+      "name": "Bar Louie",
+      "category": "bar",
+      "x": 0.5621,
+      "z": 0.7234
+    },
+    {
+      "id": "biz-7329981542",
+      "name": "Nando's",
+      "category": "chicken;portuguese",
+      "x": 0.461,
+      "z": 0.7034
+    },
+    {
+      "id": "biz-6909510864",
+      "name": "AMC Wheaton Mall 9",
+      "category": "cinema",
+      "x": 0.5639,
+      "z": 0.731
+    },
+    {
+      "id": "biz-12323845922",
+      "name": "Kefa Cafe",
+      "category": "coffee_shop",
+      "x": 0.5948,
+      "z": 0.0992
+    },
+    {
+      "id": "biz-12227675758",
+      "name": "Friends Of The Library",
+      "category": "books",
+      "x": 0.5901,
+      "z": 0.0807
+    },
+    {
+      "id": "biz-7877081599",
+      "name": "H Mart",
+      "category": "asian",
+      "x": 0.6575,
+      "z": -0.134
+    },
+    {
+      "id": "biz-10815189551",
+      "name": "Little Free Library",
+      "category": "public_bookcase",
+      "x": 1.2766,
+      "z": -0.4729
+    },
+    {
+      "id": "biz-3200053308",
+      "name": "Korean Korner",
+      "category": "supermarket",
+      "x": -0.6226,
+      "z": -0.3813
+    }
+  ]
+}
