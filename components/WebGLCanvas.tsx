@@ -2386,6 +2386,13 @@ export default function WebGLCanvas({
 
           for (const ent of entityList) {
             if (ent.doodle.surface) {
+              // Skip rooftop murals for now (walls only)
+              if (
+                ent.doodle.surface.normal[1] > 0.5 ||
+                ent.doodle.surface.wallId.endsWith(":roof")
+              ) {
+                continue;
+              }
               const wId = ent.doodle.surface.wallId;
               const existing = surfaceGroups.get(wId);
               if (existing) {

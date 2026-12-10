@@ -455,6 +455,7 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
         <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
           <Button
             size="large"
+            className="!hidden md:!inline-flex"
             icon={
               viewMode === "gallery" ? (
                 <GlobalOutlined />
