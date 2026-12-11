@@ -58,6 +58,7 @@ interface WebGLCanvasProps {
   scenicSpot?: { x: number; z: number; dist: number; elevDeg: number } | null;
   selectedSurface: MuralSurface | null;
   onSelectDoodle: (doodle: Doodle | null) => void;
+  onHoverDoodle?: (doodle: Doodle | null) => void;
   onPickSurface: (surface: MuralSurface) => void;
   onBuildingsLoaded: (buildings: BuildingOption[]) => void;
 }
@@ -1222,6 +1223,7 @@ export default function WebGLCanvas({
   scenicSpot = null,
   selectedSurface,
   onSelectDoodle,
+  onHoverDoodle,
   onPickSurface,
   onBuildingsLoaded,
 }: WebGLCanvasProps) {
@@ -1330,6 +1332,7 @@ export default function WebGLCanvas({
     scenicSpot,
     selectedSurface,
     onSelectDoodle,
+    onHoverDoodle,
     onPickSurface,
     onBuildingsLoaded,
   });
@@ -1354,6 +1357,7 @@ export default function WebGLCanvas({
       scenicSpot,
       selectedSurface,
       onSelectDoodle,
+      onHoverDoodle,
       onPickSurface,
       onBuildingsLoaded,
     };
@@ -1376,6 +1380,7 @@ export default function WebGLCanvas({
     scenicSpot,
     selectedSurface,
     onSelectDoodle,
+    onHoverDoodle,
     onPickSurface,
     onBuildingsLoaded,
   ]);
@@ -3370,6 +3375,7 @@ export default function WebGLCanvas({
                 });
                 if (
                   !isPicking &&
+                  !topHovered &&
                   mouseRef.current.active &&
                   Math.hypot(proj.sx - rawMx, proj.sy - rawMy) <= hitR
                 ) {
@@ -4221,7 +4227,13 @@ export default function WebGLCanvas({
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       }
 
-      hoveredIdRef.current = topHovered;
+      if (topHovered !== hoveredIdRef.current) {
+        hoveredIdRef.current = topHovered;
+        const hoveredDoodle = topHovered
+          ? entitiesRef.current.get(topHovered)?.doodle ?? null
+          : null;
+        propsRef.current.onHoverDoodle?.(hoveredDoodle);
+      }
       canvas.style.cursor = topHovered ? "pointer" : "default";
     };
 

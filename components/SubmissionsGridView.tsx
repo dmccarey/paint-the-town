@@ -61,7 +61,7 @@ export default function SubmissionsGridView({
               description={
                 <Text type="secondary">
                   {doodles.length === 0
-                    ? "No submissions yet — click Paint a Mural to paint the first mural!"
+                    ? "No submissions yet — click Paint My Town to paint the first mural!"
                     : "No submissions match your search."}
                 </Text>
               }

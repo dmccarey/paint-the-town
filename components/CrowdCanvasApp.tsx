@@ -69,6 +69,7 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
     total: number;
   } | null>(null);
   const [spotlightDoodle, setSpotlightDoodle] = useState<Doodle | null>(null);
+  const [hoveredDoodle, setHoveredDoodle] = useState<Doodle | null>(null);
   const [scenicSpot, setScenicSpot] = useState<ScenicSpot | null>(null);
 
   const seenIdsRef = useRef<Set<string> | null>(null);
@@ -355,6 +356,7 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
           }
           selectedSurface={selectedSurface}
           onSelectDoodle={(d) => setSelectedDoodleId(d ? d.id : null)}
+          onHoverDoodle={setHoveredDoodle}
           onBuildingsLoaded={() => {}}
           onPickSurface={(surface) => {
             setSelectedSurface(surface);
@@ -427,7 +429,7 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
                   boxShadow: "0 12px 32px rgba(56, 189, 248, 0.28)",
                 }}
               >
-                Paint a Mural
+                Paint My Town
               </Button>
               <Button
                 size="large"
@@ -505,18 +507,18 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
               boxShadow: "0 8px 24px rgba(15, 23, 42, 0.55)",
             }}
           >
-            Paint a Mural
+            Paint My Town
           </Button>
         </div>
       )}
 
-      {/* Author Caption Card (shown during idle tour OR for 5.5s after clicking a submission) */}
-      {(tourState?.doodle ?? spotlightDoodle) &&
+      {/* Author Caption Card (shown on mural hover, during idle tour, OR for 5.5s after clicking a submission) */}
+      {(hoveredDoodle ?? tourState?.doodle ?? spotlightDoodle) &&
         !showLanding &&
         viewMode === "map" &&
         !studioOpen &&
         !pickingBuilding && (() => {
-          const cardDoodle = (tourState?.doodle ?? spotlightDoodle)!;
+          const cardDoodle = (hoveredDoodle ?? tourState?.doodle ?? spotlightDoodle)!;
           return (
             <div className="pointer-events-none fixed bottom-6 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100vw-2rem)]">
               <div className="flex items-center gap-3.5 px-4 py-2.5 rounded-2xl border border-white/15 bg-slate-950/80 backdrop-blur-md shadow-2xl">
