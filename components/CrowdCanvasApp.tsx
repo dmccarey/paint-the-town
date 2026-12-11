@@ -52,6 +52,7 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
   const [focusDoodleSignal, setFocusDoodleSignal] = useState<{
     id: string;
     seq: number;
+    soloExtrude?: boolean;
   } | null>(null);
   const [fireworksSignal, setFireworksSignal] = useState<{
     id: string;
@@ -67,9 +68,11 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
     index: number;
     total: number;
   } | null>(null);
+  const [spotlightDoodle, setSpotlightDoodle] = useState<Doodle | null>(null);
   const [scenicSpot, setScenicSpot] = useState<ScenicSpot | null>(null);
 
   const seenIdsRef = useRef<Set<string> | null>(null);
+  const spotlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const studioOpenRef = useRef(false);
   const lastActivityRef = useRef<number>(0);
   const tourIndexRef = useRef<number>(0);
@@ -109,11 +112,14 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
     window.addEventListener("wheel", markActive, { passive: true });
     window.addEventListener("keydown", markActive);
     window.addEventListener("touchstart", markActive, { passive: true });
-    return () => {
+      return () => {
       window.removeEventListener("pointerdown", markActive);
       window.removeEventListener("wheel", markActive);
       window.removeEventListener("keydown", markActive);
       window.removeEventListener("touchstart", markActive);
+      if (spotlightTimerRef.current) {
+        clearTimeout(spotlightTimerRef.current);
+      }
     };
   }, []);
 
@@ -366,9 +372,17 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
           onSelectOnMap={(doodle) => {
             setViewMode("map");
             setSelectedDoodleId(doodle.id);
+            setSpotlightDoodle(doodle);
+            if (spotlightTimerRef.current) {
+              clearTimeout(spotlightTimerRef.current);
+            }
+            spotlightTimerRef.current = setTimeout(() => {
+              setSpotlightDoodle(null);
+            }, 5500);
             setFocusDoodleSignal((prev) => ({
               id: doodle.id,
               seq: (prev?.seq ?? 0) + 1,
+              soloExtrude: true,
             }));
           }}
         />
@@ -387,7 +401,7 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
           <div className="flex flex-col items-center max-w-2xl">
             <WheatonLogoSvg className="w-[min(82vw,520px)] h-auto text-white drop-shadow-[0_6px_32px_rgba(56,189,248,0.28)]" />
             <div className="mt-3 text-sm sm:text-base font-semibold uppercase tracking-[0.34em] text-sky-300">
-              Paint the Town
+              Paint My Town
             </div>
             <p className="mt-6 text-base sm:text-lg text-slate-200/90 font-normal">
               Pick any building in Wheaton and turn its walls into living community art.
@@ -413,7 +427,7 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
                   boxShadow: "0 12px 32px rgba(56, 189, 248, 0.28)",
                 }}
               >
-                Paint a Building
+                Paint a Mural
               </Button>
               <Button
                 size="large"
@@ -441,12 +455,12 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
         }
       />
 
-      {/* Top-Left Brand Lockup: WHEATON Logo + Paint the Town */}
+      {/* Top-Left Brand Lockup: WHEATON Logo + Paint My Town */}
       {!showLanding && (
-        <div className="pointer-events-none fixed top-4 left-4 z-20 flex flex-col gap-0.5 select-none">
+        <div className="pointer-events-none fixed top-4 left-4 z-20 inline-flex flex-col items-center gap-0.5 select-none">
           <WheatonLogoSvg className="h-7 sm:h-8 w-auto text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.65)]" />
-          <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-[0.22em] text-sky-300/95 drop-shadow-[0_1px_6px_rgba(0,0,0,0.8)] pl-0.5">
-            Paint the Town
+          <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-[0.22em] mr-[-0.22em] text-center text-sky-300/95 drop-shadow-[0_1px_6px_rgba(0,0,0,0.8)]">
+            Paint My Town
           </span>
         </div>
       )}
@@ -491,44 +505,51 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
               boxShadow: "0 8px 24px rgba(15, 23, 42, 0.55)",
             }}
           >
-            Draw &amp; Submit
+            Paint a Mural
           </Button>
         </div>
       )}
 
-      {/* Idle Tour Caption Overlay showing Title & Artist of the Spotlighted Mural */}
-      {tourState && !showLanding && viewMode === "map" && !studioOpen && !pickingBuilding && (
-        <div className="pointer-events-none fixed bottom-6 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100vw-2rem)]">
-          <div className="flex items-center gap-3.5 px-4 py-2.5 rounded-2xl border border-white/15 bg-slate-950/80 backdrop-blur-md shadow-2xl">
-            <div className="w-12 h-12 rounded-xl bg-slate-900/90 border border-white/10 flex items-center justify-center shrink-0 overflow-hidden">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={corsImageUrl(tourState.doodle.imageDataUrl)}
-                alt={tourState.doodle.title}
-                crossOrigin="anonymous"
-                className="w-10 h-10 object-contain"
-              />
+      {/* Author Caption Card (shown during idle tour OR for 5.5s after clicking a submission) */}
+      {(tourState?.doodle ?? spotlightDoodle) &&
+        !showLanding &&
+        viewMode === "map" &&
+        !studioOpen &&
+        !pickingBuilding && (() => {
+          const cardDoodle = (tourState?.doodle ?? spotlightDoodle)!;
+          return (
+            <div className="pointer-events-none fixed bottom-6 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100vw-2rem)]">
+              <div className="flex items-center gap-3.5 px-4 py-2.5 rounded-2xl border border-white/15 bg-slate-950/80 backdrop-blur-md shadow-2xl">
+                <div className="w-12 h-12 rounded-xl bg-slate-900/90 border border-white/10 flex items-center justify-center shrink-0 overflow-hidden">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={corsImageUrl(cardDoodle.imageDataUrl)}
+                    alt={cardDoodle.title}
+                    crossOrigin="anonymous"
+                    className="w-10 h-10 object-contain"
+                  />
+                </div>
+                <div className="min-w-0 pr-1">
+                  <div className="text-sm sm:text-base font-semibold text-white truncate max-w-[260px] sm:max-w-[360px]">
+                    {cardDoodle.title}
+                  </div>
+                  <div className="text-xs text-slate-300 truncate max-w-[260px] sm:max-w-[360px]">
+                    by {cardDoodle.artist}
+                    {cardDoodle.buildingName
+                      ? ` · ${cardDoodle.buildingName}`
+                      : ""}
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    {new Date(cardDoodle.createdAt).toLocaleDateString(
+                      undefined,
+                      { month: "short", day: "numeric", year: "numeric" }
+                    )}
+                  </div>
+                </div>
+              </div>
             </div>
-            <div className="min-w-0 pr-1">
-              <div className="text-sm sm:text-base font-semibold text-white truncate max-w-[260px] sm:max-w-[360px]">
-                {tourState.doodle.title}
-              </div>
-              <div className="text-xs text-slate-300 truncate max-w-[260px] sm:max-w-[360px]">
-                by {tourState.doodle.artist}
-                {tourState.doodle.buildingName
-                  ? ` · ${tourState.doodle.buildingName}`
-                  : ""}
-              </div>
-              <div className="text-[11px] text-slate-400 mt-0.5">
-                {new Date(tourState.doodle.createdAt).toLocaleDateString(
-                  undefined,
-                  { month: "short", day: "numeric", year: "numeric" }
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+          );
+        })()}
 
       {/* Step 1 Banner: Pick a Wall or Roof before Opening the Matched Canvas */}
       {pickingBuilding && (

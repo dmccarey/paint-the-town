@@ -46,7 +46,7 @@ interface WebGLCanvasProps {
   poisEnabled: boolean;
   selectedDoodleId: string | null;
   nudgeSignal: { id: string; seq: number } | null;
-  focusDoodleSignal: { id: string; seq: number } | null;
+  focusDoodleSignal: { id: string; seq: number; soloExtrude?: boolean } | null;
   fireworksSignal: { id: string; color: string; seq: number } | null;
   cityNavSignal: {
     action: "zoomIn" | "zoomOut" | "reset";
@@ -1273,6 +1273,9 @@ export default function WebGLCanvas({
     focusDoodleId: null as string | null,
     focusStartSec: 0,
     focusUntilSec: 0,
+    // Temporary solo-extrusion spotlight when clicking a submission card
+    soloDoodleId: null as string | null,
+    soloUntilSec: 0,
     // Cached unobstructed (yaw, elevRad) for current focusDoodleId
     focusResolvedId: null as string | null,
     focusBaseYaw: 0,
@@ -1566,6 +1569,12 @@ export default function WebGLCanvas({
     cityCameraRef.current.focusResolvedId = null;
     cityCameraRef.current.focusStartSec = nowSec;
     cityCameraRef.current.focusUntilSec = nowSec + 6.5;
+    cityCameraRef.current.soloDoodleId = focusDoodleSignal.soloExtrude
+      ? focusDoodleSignal.id
+      : null;
+    cityCameraRef.current.soloUntilSec = focusDoodleSignal.soloExtrude
+      ? nowSec + 5.5
+      : 0;
     cityCameraRef.current.userMovedCamera = false;
   }, [focusDoodleSignal]);
 
@@ -3112,12 +3121,17 @@ export default function WebGLCanvas({
             gl.depthMask(true);
           }
 
-          // Solo-extrusion state during idle tour: flatten all other buildings smoothly to ground footprints
-          const isSoloTour = Boolean(propsRef.current.tourActive && focusedSlot);
-          const soloBuildingIdx =
-            isSoloTour && focusedSlot
-              ? city.buildingIndexMap.get(focusedSlot.buildingId) ?? -1
-              : -1;
+          // Solo-extrusion state during idle tour OR for a few seconds after clicking a submission:
+          // flatten all other buildings smoothly to ground footprints so the mural is unobstructed
+          const soloSlot =
+            propsRef.current.tourActive && focusedSlot
+              ? focusedSlot
+              : cam.soloDoodleId && nowSec < cam.soloUntilSec
+                ? doodlePrimarySlot.get(cam.soloDoodleId) ?? null
+                : null;
+          const soloBuildingIdx = soloSlot
+            ? city.buildingIndexMap.get(soloSlot.buildingId) ?? -1
+            : -1;
           const targetOtherScale = soloBuildingIdx >= 0 ? 0.02 : 1.0;
           otherBuildingsScale +=
             (targetOtherScale - otherBuildingsScale) * Math.min(1, rawDt * 4.8);
@@ -3166,9 +3180,11 @@ export default function WebGLCanvas({
           }
 
           // 3C-2. Vertical 3D POI stem lines rising from large landmark rooftops & local businesses
-          // Automatically hidden during solo-building Tour mode for a clean, uncluttered stage
+          // Automatically hidden during solo-building Tour / submission spotlight for a clean stage
           const showPois =
-            propsRef.current.poisEnabled && !propsRef.current.tourActive;
+            propsRef.current.poisEnabled &&
+            !propsRef.current.tourActive &&
+            soloBuildingIdx < 0;
           if (showPois && city.poiStemCount > 0) {
             gl.useProgram(cityLineProgram);
             gl.bindBuffer(gl.ARRAY_BUFFER, cityPoiStemBuffer);
@@ -3280,8 +3296,8 @@ export default function WebGLCanvas({
               const { slot } = job;
               if (
                 soloBuildingIdx >= 0 &&
-                focusedSlot &&
-                slot.buildingId !== focusedSlot.buildingId
+                soloSlot &&
+                slot.buildingId !== soloSlot.buildingId
               ) {
                 continue;
               }

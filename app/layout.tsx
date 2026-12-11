@@ -4,7 +4,7 @@ import { AntdRegistry } from "@ant-design/nextjs-registry";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Paint the Town — Crowd-Sourced WebGL Mural Canvas",
+  title: "Paint My Town — Crowd-Sourced WebGL Mural Canvas",
   description:
     "Draw a doodle and paint it onto real Downtown Wheaton buildings as an animated WebGL community mural.",
 };
@@ -16,7 +16,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         <Suspense
           fallback={
             <div className="w-screen h-dvh bg-slate-950 flex items-center justify-center text-slate-400 text-sm">
-              Loading Paint the Town…
+              Loading Paint My Town…
             </div>
           }
         >

@@ -8,6 +8,7 @@ import {
   Divider,
   Drawer,
   Input,
+  Modal,
   Segmented,
   Slider,
   Space,
@@ -482,6 +483,10 @@ export default function DoodleStudioDrawer({
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
   const [moderationError, setModerationError] = useState<string | null>(null);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [pendingImageDataUrl, setPendingImageDataUrl] = useState<string | null>(
+    null
+  );
 
   const canvasDims = useMemo(
     () => computeCanvasDims(selectedSurface, expanded),
@@ -671,7 +676,7 @@ export default function DoodleStudioDrawer({
     pushHistory();
   };
 
-  const handleSubmit = async () => {
+  const handleProceedToDetails = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -712,12 +717,20 @@ export default function DoodleStudioDrawer({
     } else {
       imageDataUrl = canvas.toDataURL("image/png");
     }
+
+    setModerationError(null);
+    setPendingImageDataUrl(imageDataUrl);
+    setDetailsOpen(true);
+  };
+
+  const handleFinalSubmit = async (skipMetadata = false) => {
+    if (!pendingImageDataUrl) return;
     setModerationError(null);
     try {
       await onSubmit({
-        title: title.trim() || "Crowd Doodle",
-        artist: artist.trim() || "Guest Artist",
-        imageDataUrl,
+        title: skipMetadata ? "Crowd Doodle" : title.trim() || "Crowd Doodle",
+        artist: skipMetadata ? "Guest Artist" : artist.trim() || "Guest Artist",
+        imageDataUrl: pendingImageDataUrl,
         animation,
         speed: 1.1,
         scale: 1.0,
@@ -728,14 +741,21 @@ export default function DoodleStudioDrawer({
       });
 
       // Clear pad after successful launch
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const canvas = canvasRef.current;
+      const ctx = canvas?.getContext("2d", { willReadFrequently: true });
+      if (canvas && ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
       historyRef.current = [];
       historyIndexRef.current = -1;
       setHasStrokes(false);
       setTitle("");
+      setPendingImageDataUrl(null);
+      setDetailsOpen(false);
       pushHistory();
       onClose();
     } catch (err) {
+      setDetailsOpen(false);
       setModerationError(
         err instanceof Error
           ? err.message
@@ -802,7 +822,7 @@ export default function DoodleStudioDrawer({
             icon={<RocketOutlined />}
             loading={submitting}
             disabled={!hasStrokes}
-            onClick={handleSubmit}
+            onClick={handleProceedToDetails}
           >
             {submitting ? "Submitting…" : "Submit"}
           </Button>
@@ -1146,35 +1166,97 @@ export default function DoodleStudioDrawer({
                 })}
               </div>
             </div>
-
-            {/* Metadata */}
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Text type="secondary" className="text-xs block mb-1">
-                  Doodle Title
-                </Text>
-                <Input
-                  placeholder="e.g. Happy Jellyfish"
-                  maxLength={48}
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                />
-              </div>
-              <div>
-                <Text type="secondary" className="text-xs block mb-1">
-                  Your Name
-                </Text>
-                <Input
-                  placeholder="e.g. Alex"
-                  maxLength={32}
-                  value={artist}
-                  onChange={(e) => setArtist(e.target.value)}
-                />
-              </div>
-            </div>
           </div>
         </div>
       </div>
+
+      {/* Step 2: Optional Title & Artist Name Modal */}
+      <Modal
+        open={detailsOpen}
+        centered
+        width={420}
+        title="Sign Your Mural (Optional)"
+        onCancel={() => {
+          if (!submitting) setDetailsOpen(false);
+        }}
+        mask={{ closable: !submitting }}
+        footer={
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <Button
+              disabled={submitting}
+              onClick={() => setDetailsOpen(false)}
+            >
+              Back
+            </Button>
+            <Space>
+              <Button
+                disabled={submitting}
+                onClick={() => void handleFinalSubmit(true)}
+              >
+                Skip &amp; Submit
+              </Button>
+              <Button
+                type="primary"
+                icon={<RocketOutlined />}
+                loading={submitting}
+                onClick={() => void handleFinalSubmit(false)}
+              >
+                {submitting ? "Submitting…" : "Submit Mural"}
+              </Button>
+            </Space>
+          </div>
+        }
+      >
+        <div className="flex flex-col gap-4 py-2">
+          {pendingImageDataUrl && (
+            <div className="flex items-center justify-center rounded-xl border border-white/10 bg-slate-950/80 p-3 max-h-44 overflow-hidden">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={pendingImageDataUrl}
+                alt="Your mural preview"
+                className="max-h-36 max-w-full object-contain"
+              />
+            </div>
+          )}
+
+          {selectedSurface && (
+            <div className="flex items-center gap-1.5 text-xs text-sky-300">
+              <EnvironmentOutlined />
+              <span className="truncate">
+                Placing on <strong>{selectedSurface.buildingName}</strong>
+              </span>
+            </div>
+          )}
+
+          <div>
+            <Text type="secondary" className="text-xs block mb-1">
+              Mural Title <span className="opacity-60">(optional)</span>
+            </Text>
+            <Input
+              placeholder="e.g. Wheaton Sunset"
+              maxLength={48}
+              value={title}
+              disabled={submitting}
+              onChange={(e) => setTitle(e.target.value)}
+              onPressEnter={() => void handleFinalSubmit(false)}
+            />
+          </div>
+
+          <div>
+            <Text type="secondary" className="text-xs block mb-1">
+              Your Name <span className="opacity-60">(optional)</span>
+            </Text>
+            <Input
+              placeholder="e.g. Alex"
+              maxLength={32}
+              value={artist}
+              disabled={submitting}
+              onChange={(e) => setArtist(e.target.value)}
+              onPressEnter={() => void handleFinalSubmit(false)}
+            />
+          </div>
+        </div>
+      </Modal>
     </Drawer>
   );
 }

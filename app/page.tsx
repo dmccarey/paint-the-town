@@ -6,7 +6,7 @@ export default function Home() {
     <Suspense
       fallback={
         <div className="w-screen h-dvh bg-slate-950 flex items-center justify-center text-slate-400 text-sm">
-          Loading Paint the Town WebGL Canvas…
+          Loading Paint My Town WebGL Canvas…
         </div>
       }
     >
