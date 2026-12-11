@@ -7,6 +7,7 @@ import {
   SearchOutlined,
 } from "@ant-design/icons";
 import type { Doodle } from "@/lib/types";
+import { corsImageUrl } from "@/lib/imageUrl";
 
 const { Text } = Typography;
 
@@ -102,7 +103,7 @@ export default function SubmissionsGridView({
                     >
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img
-                        src={doodle.imageDataUrl}
+                        src={corsImageUrl(doodle.imageDataUrl)}
                         alt={doodle.title}
                         crossOrigin="anonymous"
                         loading="lazy"

@@ -29,6 +29,7 @@ import {
   WheatonTrafficEngine,
   type WheatonRoadsDataset,
 } from "@/lib/wheatonTrafficEngine";
+import { corsImageUrl } from "@/lib/imageUrl";
 
 interface WebGLCanvasProps {
   doodles: Doodle[];
@@ -2128,7 +2129,8 @@ export default function WebGLCanvas({
       residentTexCountRef.current = MAX_RESIDENT_TEXTURES;
     };
 
-    const ensureEntityTexture = (entity: SpriteEntity) => {
+    const ensureEntityTexture = (entity: SpriteEntity | undefined) => {
+      if (!entity) return;
       entity.lastUsedFrame = frameCounterRef.current;
       if (entity.ready && entity.texture) return;
       if (entity.loading) return;
@@ -2140,12 +2142,11 @@ export default function WebGLCanvas({
       inFlightTexLoadsRef.current += 1;
       const targetId = entity.doodle.id;
       const retries = entity.retryCount ?? 0;
-      const rawUrl = entity.doodle.imageDataUrl;
-      // On retry (e.g., recovering from a stale no-cors browser disk cache entry), append ?cors=1
+      const baseUrl = corsImageUrl(entity.doodle.imageDataUrl);
       const srcUrl =
-        retries > 0 && /^https?:\/\//i.test(rawUrl)
-          ? `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}cors=${retries}`
-          : rawUrl;
+        retries > 0 && /^https?:\/\//i.test(baseUrl)
+          ? `${baseUrl}&r=${retries}`
+          : baseUrl;
 
       const img = new Image();
       img.crossOrigin = "anonymous";
@@ -2234,7 +2235,7 @@ export default function WebGLCanvas({
     const frame = (ts: number) => {
       rafId = requestAnimationFrame(frame);
       frameCounterRef.current += 1;
-      const rawDt = Math.min(0.05, (ts - lastTs) / 1000);
+      const rawDt = Math.max(0, Math.min(0.05, (ts - lastTs) / 1000));
       lastTs = ts;
 
       const {
@@ -2585,8 +2586,10 @@ export default function WebGLCanvas({
             if (group.length === 1) {
               return { entity: group[0], cycleAlpha: 1.0 };
             }
-            const cyclePos = simTime / CYCLE_SECONDS;
-            const cycleIdx = Math.floor(cyclePos) % group.length;
+            const cyclePos = Math.max(0, simTime) / CYCLE_SECONDS;
+            const cycleIdx =
+              ((Math.floor(cyclePos) % group.length) + group.length) %
+              group.length;
             const frac = cyclePos - Math.floor(cyclePos);
             const fadeIn = Math.min(1, frac / 0.12);
             const fadeOut = Math.min(1, (1 - frac) / 0.12);

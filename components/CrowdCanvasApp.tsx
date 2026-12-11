@@ -17,6 +17,7 @@ import WebGLCanvas from "./WebGLCanvas";
 import DoodleStudioDrawer from "./DoodleStudioDrawer";
 import SubmissionsGridView from "./SubmissionsGridView";
 import WheatonMarquee, { WheatonLogoSvg } from "./WheatonMarquee";
+import { corsImageUrl } from "@/lib/imageUrl";
 import type {
   CreateDoodlePayload,
   Doodle,
@@ -502,7 +503,7 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
             <div className="w-12 h-12 rounded-xl bg-slate-900/90 border border-white/10 flex items-center justify-center shrink-0 overflow-hidden">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={tourState.doodle.imageDataUrl}
+                src={corsImageUrl(tourState.doodle.imageDataUrl)}
                 alt={tourState.doodle.title}
                 crossOrigin="anonymous"
                 className="w-10 h-10 object-contain"

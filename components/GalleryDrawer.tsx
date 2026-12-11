@@ -18,6 +18,7 @@ import {
   DeleteOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
+import { corsImageUrl } from "@/lib/imageUrl";
 import {
   ANIMATION_STYLES,
   type AnimationStyle,
@@ -112,7 +113,7 @@ export default function GalleryDrawer({
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
-                      src={doodle.imageDataUrl}
+                      src={corsImageUrl(doodle.imageDataUrl)}
                       alt={doodle.title}
                       crossOrigin="anonymous"
                       className="w-12 h-12 object-contain"
