@@ -483,6 +483,7 @@ export default function DoodleStudioDrawer({
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
   const [moderationError, setModerationError] = useState<string | null>(null);
+  const [checkingModeration, setCheckingModeration] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [pendingImageDataUrl, setPendingImageDataUrl] = useState<string | null>(
     null
@@ -676,7 +677,7 @@ export default function DoodleStudioDrawer({
     pushHistory();
   };
 
-  const handleProceedToDetails = () => {
+  const handleProceedToDetails = async () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -719,8 +720,35 @@ export default function DoodleStudioDrawer({
     }
 
     setModerationError(null);
-    setPendingImageDataUrl(imageDataUrl);
-    setDetailsOpen(true);
+    setCheckingModeration(true);
+    try {
+      const res = await fetch("/api/doodles/moderate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ imageDataUrl }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        allowed?: boolean;
+        error?: string;
+        moderation?: { reason?: string };
+      };
+      if (!res.ok || data.allowed === false) {
+        setModerationError(
+          data.moderation?.reason ||
+            data.error ||
+            "This drawing was flagged by content moderation."
+        );
+        return;
+      }
+      setPendingImageDataUrl(imageDataUrl);
+      setDetailsOpen(true);
+    } catch {
+      setModerationError(
+        "Unable to verify drawing safety right now. Please try again."
+      );
+    } finally {
+      setCheckingModeration(false);
+    }
   };
 
   const handleFinalSubmit = async (skipMetadata = false) => {
@@ -820,11 +848,15 @@ export default function DoodleStudioDrawer({
             type="primary"
             size="large"
             icon={<RocketOutlined />}
-            loading={submitting}
-            disabled={!hasStrokes}
-            onClick={handleProceedToDetails}
+            loading={checkingModeration || submitting}
+            disabled={!hasStrokes || checkingModeration}
+            onClick={() => void handleProceedToDetails()}
           >
-            {submitting ? "Submitting…" : "Submit"}
+            {checkingModeration
+              ? "Checking…"
+              : submitting
+                ? "Submitting…"
+                : "Submit"}
           </Button>
         </div>
       }
