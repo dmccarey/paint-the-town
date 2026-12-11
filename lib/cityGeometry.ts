@@ -353,11 +353,11 @@ export function buildWheatonCityMesh(raw: WheatonCityRaw): CityMeshData {
         const yTop = yBot + muralH;
         const offset = MURAL_WALL_OFFSET; // flush against facade; z-fighting prevented by POLYGON_OFFSET_FILL
 
-        // Map p1 -> left (u=0) and p0 -> right (u=1) so artwork isn't mirrored from street view
-        const mxLeft = x0 + dx * (1 - padT) + nx * offset;
-        const mzLeft = z0 + dz * (1 - padT) + nz * offset;
-        const mxRight = x0 + dx * padT + nx * offset;
-        const mzRight = z0 + dz * padT + nz * offset;
+        // Map p0 -> left (u=0) and p1 -> right (u=1) so artwork reads left-to-right from street view
+        const mxLeft = x0 + dx * padT + nx * offset;
+        const mzLeft = z0 + dz * padT + nz * offset;
+        const mxRight = x0 + dx * (1 - padT) + nx * offset;
+        const mzRight = z0 + dz * (1 - padT) + nz * offset;
 
         bWalls.push({
           buildingId: b.id,
@@ -511,8 +511,8 @@ export function raycastCitySurfaces(
   const muralH = w.h * 0.92;
   const muralW = w.len * 0.94;
   const padT = 0.03;
-  const uRight = padT;
-  const uLeft = 1 - padT;
+  const uLeft = padT;
+  const uRight = 1 - padT;
 
   const yBot = w.h * 0.04;
   const yTop = yBot + muralH;

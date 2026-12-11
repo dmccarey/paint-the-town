@@ -3381,10 +3381,24 @@ export default function WebGLCanvas({
                 slot.center[2] + (p[2] - slot.center[2]) * pulse,
               ];
 
-              const bl = lerpPt(slot.bl);
-              const br = lerpPt(slot.br);
-              const tl = lerpPt(slot.tl);
-              const tr = lerpPt(slot.tr);
+              let bl = lerpPt(slot.bl);
+              let br = lerpPt(slot.br);
+              let tl = lerpPt(slot.tl);
+              let tr = lerpPt(slot.tr);
+
+              // Ensure mural always reads left-to-right from street view (also fixes previously saved S3 surfaces):
+              // Facing the wall along -normal with up=(0,1,0), viewer-right is (-normal) x up = (nz, 0, -nx).
+              const rightDot =
+                (br[0] - bl[0]) * slot.normal[2] +
+                (br[2] - bl[2]) * -slot.normal[0];
+              if (rightDot < 0) {
+                const tmpB = bl;
+                bl = br;
+                br = tmpB;
+                const tmpT = tl;
+                tl = tr;
+                tr = tmpT;
+              }
 
               // Interleaved [x, y, z, u, v] for 2 triangles (v=0 at top, v=1 at bottom)
               const quad = new Float32Array([
