@@ -504,6 +504,7 @@ function CrowdCanvasContent({ initialView = "map" }: { initialView?: "map" | "ga
               <img
                 src={tourState.doodle.imageDataUrl}
                 alt={tourState.doodle.title}
+                crossOrigin="anonymous"
                 className="w-10 h-10 object-contain"
               />
             </div>

@@ -104,6 +104,7 @@ export default function SubmissionsGridView({
                       <img
                         src={doodle.imageDataUrl}
                         alt={doodle.title}
+                        crossOrigin="anonymous"
                         loading="lazy"
                         className="w-full h-full object-contain drop-shadow-[0_4px_18px_rgba(0,0,0,0.45)]"
                       />

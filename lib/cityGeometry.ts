@@ -1,5 +1,8 @@
 import type { MuralSurface } from "./types";
 
+// Tiny outward nudge so murals sit flush on building facades (depth bias handled by gl.POLYGON_OFFSET_FILL)
+export const MURAL_WALL_OFFSET = 0.00015;
+
 export interface RawOsmBuilding {
   id: string;
   name: string;
@@ -96,6 +99,7 @@ export interface CityMeshData {
   muralSlots: CityMuralSlot[];
   // All exterior walls & rooftops across all 8,911 buildings for exact 3D raycast picking
   allWalls: CityWallRecord[];
+  wallById: Map<string, CityWallRecord>;
   allRoofs: CityRoofRecord[];
 }
 
@@ -347,7 +351,7 @@ export function buildWheatonCityMesh(raw: WheatonCityRaw): CityMeshData {
         const padT = 0.03;
         const yBot = h * 0.04;
         const yTop = yBot + muralH;
-        const offset = 0.0022; // offset outward along normal to avoid z-fighting
+        const offset = MURAL_WALL_OFFSET; // flush against facade; z-fighting prevented by POLYGON_OFFSET_FILL
 
         // Map p1 -> left (u=0) and p0 -> right (u=1) so artwork isn't mirrored from street view
         const mxLeft = x0 + dx * (1 - padT) + nx * offset;
@@ -430,6 +434,11 @@ export function buildWheatonCityMesh(raw: WheatonCityRaw): CityMeshData {
     poiStems.push(cand.x, cand.y, cand.z, cand.x, topY, cand.z);
   }
 
+  const wallById = new Map<string, CityWallRecord>();
+  for (const w of allWalls) {
+    wallById.set(w.wallId, w);
+  }
+
   return {
     solidVerts: new Float32Array(solid),
     solidCount: solid.length / 5,
@@ -445,6 +454,7 @@ export function buildWheatonCityMesh(raw: WheatonCityRaw): CityMeshData {
     pois,
     muralSlots: candidateSlots.slice(0, 160),
     allWalls,
+    wallById,
     allRoofs,
   };
 }
@@ -506,7 +516,7 @@ export function raycastCitySurfaces(
 
   const yBot = w.h * 0.04;
   const yTop = yBot + muralH;
-  const offset = 0.0025;
+  const offset = MURAL_WALL_OFFSET;
 
   const mxLeft = w.x0 + w.dx * uLeft + w.nx * offset;
   const mzLeft = w.z0 + w.dz * uLeft + w.nz * offset;

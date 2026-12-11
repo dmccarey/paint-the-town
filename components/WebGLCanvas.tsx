@@ -14,6 +14,7 @@ import type {
 import {
   buildWheatonCityMesh,
   isLineOfSightBlocked,
+  MURAL_WALL_OFFSET,
   projectWheatonLonLat,
   raycastCitySurfaces,
   type CityMeshData,
@@ -66,6 +67,8 @@ interface SpriteEntity {
   ready: boolean;
   loading: boolean;
   lastUsedFrame: number;
+  retryCount?: number;
+  nextRetryAt?: number;
   // Physics state in CSS pixels
   x: number;
   y: number;
@@ -1108,8 +1111,8 @@ function projectWorldPoint(
 }
 
 const MAX_TEX_DIM = 512;
-const MAX_RESIDENT_TEXTURES = 72;
-const MAX_CONCURRENT_TEX_LOADS = 6;
+const MAX_RESIDENT_TEXTURES = 120;
+const MAX_CONCURRENT_TEX_LOADS = 10;
 
 function downsampleImageForWebGL(img: HTMLImageElement): TexImageSource {
   const nw = img.naturalWidth || img.width;
@@ -2129,11 +2132,21 @@ export default function WebGLCanvas({
       entity.lastUsedFrame = frameCounterRef.current;
       if (entity.ready && entity.texture) return;
       if (entity.loading) return;
+      const nowMs = performance.now();
+      if (entity.nextRetryAt && nowMs < entity.nextRetryAt) return;
       if (inFlightTexLoadsRef.current >= MAX_CONCURRENT_TEX_LOADS) return;
 
       entity.loading = true;
       inFlightTexLoadsRef.current += 1;
       const targetId = entity.doodle.id;
+      const retries = entity.retryCount ?? 0;
+      const rawUrl = entity.doodle.imageDataUrl;
+      // On retry (e.g., recovering from a stale no-cors browser disk cache entry), append ?cors=1
+      const srcUrl =
+        retries > 0 && /^https?:\/\//i.test(rawUrl)
+          ? `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}cors=${retries}`
+          : rawUrl;
+
       const img = new Image();
       img.crossOrigin = "anonymous";
       img.onload = () => {
@@ -2145,6 +2158,8 @@ export default function WebGLCanvas({
         const currentEntity = entitiesRef.current.get(targetId);
         if (!currentEntity) return;
         currentEntity.loading = false;
+        currentEntity.retryCount = 0;
+        currentEntity.nextRetryAt = 0;
         if (!currentGl || currentEntity.texture) return;
 
         const source = downsampleImageForWebGL(img);
@@ -2191,9 +2206,19 @@ export default function WebGLCanvas({
           inFlightTexLoadsRef.current - 1
         );
         const currentEntity = entitiesRef.current.get(targetId);
-        if (currentEntity) currentEntity.loading = false;
+        if (currentEntity) {
+          currentEntity.loading = false;
+          const nextRetries = (currentEntity.retryCount ?? 0) + 1;
+          currentEntity.retryCount = nextRetries;
+          // Retry quickly once with ?cors=1 to bypass poisoned no-cors cache, then back off exponentially
+          const delayMs =
+            nextRetries === 1
+              ? 150
+              : Math.min(30_000, 1000 * Math.pow(2, nextRetries - 1));
+          currentEntity.nextRetryAt = performance.now() + delayMs;
+        }
       };
-      img.src = entity.doodle.imageDataUrl;
+      img.src = srcUrl;
     };
 
     let rafId = 0;
@@ -2508,8 +2533,32 @@ export default function WebGLCanvas({
               if (existing) {
                 existing.entities.push(ent);
               } else {
+                // Pull previously saved surfaces (which used a larger 0.0025 offset) flush to the wall
+                let surface = ent.doodle.surface;
+                const wall = city.wallById.get(wId);
+                if (wall) {
+                  const distFromWall =
+                    (surface.center[0] - wall.x0) * wall.nx +
+                    (surface.center[2] - wall.z0) * wall.nz;
+                  const pull = distFromWall - MURAL_WALL_OFFSET;
+                  if (pull > 0.00005) {
+                    const dx = wall.nx * pull;
+                    const dz = wall.nz * pull;
+                    const shift = (
+                      p: [number, number, number]
+                    ): [number, number, number] => [p[0] - dx, p[1], p[2] - dz];
+                    surface = {
+                      ...surface,
+                      bl: shift(surface.bl),
+                      br: shift(surface.br),
+                      tl: shift(surface.tl),
+                      tr: shift(surface.tr),
+                      center: shift(surface.center),
+                    };
+                  }
+                }
                 surfaceGroups.set(wId, {
-                  surface: ent.doodle.surface,
+                  surface,
                   entities: [ent],
                 });
               }
@@ -3265,6 +3314,8 @@ export default function WebGLCanvas({
             const drawLimit = Math.min(visibleJobs.length, MAX_RESIDENT_TEXTURES);
 
             gl.depthMask(false); // keep depth test ON so buildings occlude murals, don't write transparent depth
+            gl.enable(gl.POLYGON_OFFSET_FILL);
+            gl.polygonOffset(-2.0, -4.0);
             gl.useProgram(cityMuralProgram);
             gl.bindBuffer(gl.ARRAY_BUFFER, cityMuralBuffer);
             gl.uniformMatrix4fv(cityMuralLoc.mvp, false, mvp);
@@ -3369,6 +3420,7 @@ export default function WebGLCanvas({
               gl.drawArrays(gl.TRIANGLES, 0, 6);
             }
 
+            gl.disable(gl.POLYGON_OFFSET_FILL);
             gl.depthMask(true);
           }
 
@@ -3381,7 +3433,7 @@ export default function WebGLCanvas({
               topHovered = hoveredSurfaceRef.current.wallId;
             }
             const [nx, ny, nz] = previewSurface.normal;
-            const bump = 0.002;
+            const bump = 0.00012;
             const addN = (p: [number, number, number]) => [
               p[0] + nx * bump,
               p[1] + ny * bump,
@@ -3393,6 +3445,8 @@ export default function WebGLCanvas({
             const tr = addN(previewSurface.tr);
 
             gl.depthMask(false);
+            gl.enable(gl.POLYGON_OFFSET_FILL);
+            gl.polygonOffset(-3.0, -6.0);
             gl.useProgram(cityLineProgram);
             gl.uniformMatrix4fv(cityLineLoc.mvp, false, mvp);
             gl.bindBuffer(gl.ARRAY_BUFFER, cityMuralBuffer);
@@ -3434,6 +3488,7 @@ export default function WebGLCanvas({
               gl.uniform4f(cityLineLoc.color, 0.55, 0.92, 1.0, 0.95);
             }
             gl.drawArrays(gl.LINES, 0, 8);
+            gl.disable(gl.POLYGON_OFFSET_FILL);
             gl.depthMask(true);
           }
 

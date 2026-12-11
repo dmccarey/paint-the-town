@@ -114,6 +114,7 @@ export default function GalleryDrawer({
                     <img
                       src={doodle.imageDataUrl}
                       alt={doodle.title}
+                      crossOrigin="anonymous"
                       className="w-12 h-12 object-contain"
                     />
                   </div>
